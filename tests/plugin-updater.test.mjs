@@ -4,6 +4,7 @@ import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import test from 'node:test'
 import { handlePluginUpdateEscape, manualPluginUpdateCommand } from '../src/plugin-update-ui.js'
+import { PACKAGE_NAME, UPDATE_ENDPOINT } from '../lib/identity.js'
 import { isDshCliEntry, isNewerVersion, isTrustedUpdateRequest, mergeMinimumReleaseAgeExclude, PLUGIN_UPDATE_HEADER, recordReleaseAgeExclude, resolveUpdateRuntime, shouldNotifyParent } from '../lib/plugin-updater.js'
 
 test('IM 独立更新只接受同源专用请求', () => {
@@ -67,7 +68,9 @@ test('IM 客户端与 Host 绑定自身更新入口', async () => {
     client.indexOf('const t = ctx.locale.bind(IM_LOCALE_NS)') < client.indexOf('ctx.effect(() => observePluginUpdate'),
     '更新 UI effect 同步执行前必须先初始化 locale 绑定',
   )
-  assert.match(host, /endpoint: '\/api\/michengai\/dsh-im-connect\/update'/)
+  // fork：入口用身份常量拼端点与包名，不在源码里写死上游字符串。
+  assert.match(host, /endpoint: UPDATE_ENDPOINT/)
+  assert.match(host, /packageName: PACKAGE_NAME/)
   assert.match(await readFile(new URL('../src/plugin-updater.ts', import.meta.url), 'utf8'), /const notifyParent = shouldNotifyParent\(target\)/)
   assert.match(await readFile(new URL('../src/plugin-updater.ts', import.meta.url), 'utf8'), /isDshCliEntry/)
 })

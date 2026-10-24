@@ -28,6 +28,20 @@ export interface ReplyStream {
 
 export type MessageStatus = 'queued' | 'processing' | 'waiting' | 'success' | 'ended' | 'error' | 'cancelled' | 'cleared'
 
+/**
+ * 通知实际走通的推送方式。
+ *
+ * `active` 是平台侧的主动推送，不依赖入站消息；`passive` 借用最近一条入站
+ * 消息的被动回复窗口，平台若把主动推送（权限 / 额度 / 用户开关）关掉，就只剩
+ * 这条通路。
+ */
+export type NotificationMode = 'active' | 'passive'
+
+/** 通知在两条通路上都发不出去：调用方只记录，不重试，也不当作「可能已送达」。 */
+export class NotificationUnavailable extends Error {
+  override name = 'NotificationUnavailable'
+}
+
 /** 已发送卡片的更新句柄；更新只能修改原消息，不能再次发送。 */
 export interface ChoiceReceipt { close(text: string): Promise<void> }
 
@@ -40,12 +54,40 @@ export interface ChannelAdapter {
   start(): void | Promise<void>
   stop(): void | Promise<void>
   send(chatId: string, text: string): Promise<void>
+  /**
+   * 非 IM 会话的动态通知。
+   *
+   * 先尝试主动推送；平台明确拒绝主动消息时，回退到最近一条入站消息的被动回复
+   * 窗口。返回值说明本次真正走通的方式，供设置页与日志核对。两条通路都不可用
+   * 时必须抛错：调用方只记录、不重试，也不猜「可能已送达」。
+   */
+  sendNotification?(chatId: string, text: string): Promise<NotificationMode>
   /** 稳定收件目标可用时允许后台补发；没有此能力的渠道等待原聊天新消息。 */
   canDeliverDeferred?(): boolean
-  /** 原生选择卡片的容量，用于菜单分页；超长正文仍完整降级为文字。 */
-  readonly choiceLimits?: { maxButtons: number; maxTextLength: number }
-  /** numberedChoicesIncluded 表示正文已包含与按钮顺序一致的完整编号选项，渠道无需再次追加。 */
-  sendChoices?(message: ImMessage, text: string, buttons: Array<{ label: string; token: string }>, options?: { numberedChoicesIncluded?: boolean }): Promise<void | ChoiceReceipt>
+  /**
+   * 原生选择卡片的容量，用于菜单分页；超长正文仍完整降级为文字。
+   *
+   * `maxButtonsFor` 在按钮文本已知后给出这份菜单真正能放下的按钮数：同一键盘的行宽
+   * 由最宽的按钮决定，短标签能排更多列。有它就优先用它，避免分页与真实容量不一致。
+   */
+  readonly choiceLimits?: {
+    maxButtons: number
+    maxTextLength: number
+    /** 单个按钮文本的码点预算；缺省 18。 */
+    maxButtonText?: number
+    /**
+     * 按列数给出按钮文本的码点预算。单列按钮占满整行（长 id 列表就是这种），
+     * 能比多列按钮多放一倍以上的文字；没有它就退回 maxButtonText。
+     */
+    maxButtonTextFor?(columns?: number): number
+    /** columns 由卡片指定时（例如长 id 列表要单列），按该列数重算容量。 */
+    maxButtonsFor?(labels: readonly string[], columns?: number): number
+  }
+  /**
+   * numberedChoicesIncluded 表示按钮文本已自带序号，渠道无需在正文里再列一遍编号选项。
+   * columns 是卡片要求的每行按钮数（1 = 一行一个），渠道不支持时可以忽略。
+   */
+  sendChoices?(message: ImMessage, text: string, buttons: Array<{ label: string; token: string }>, options?: { numberedChoicesIncluded?: boolean; columns?: number }): Promise<void | ChoiceReceipt>
   /** 发送宿主已允许读取的完整文件；失败必须抛错，取消后不继续提交消息。 */
   sendFile?(chatId: string, file: { name: string; data: Uint8Array }, signal?: AbortSignal): Promise<void>
   setMessageHandler(handler: (msg: ImMessage) => void | Promise<void>): void

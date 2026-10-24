@@ -169,7 +169,8 @@ test('workspace 接续的普通 Host ID 会话回传回复、标题及审批，�
     const count = sent.length
     await handlers['session/event']({ id: 'unbound-web' }, { type: 'assistant/message', data: { message: { content: [{ type: 'text', text: '不可回传' }] } } })
     assert.equal(sent.length, count)
-    const approval = handlers['approval/request']({ session: { id }, toolName: 'read_file' }, async () => 'fallback')
+    // 原生提示照常出现在网页上并等人点：给一个永不结算的 next。
+    const approval = handlers['approval/request']({ session: { id }, toolName: 'read_file' }, () => new Promise(() => {}))
     await waitFor(() => engine.broker.has(id))
     inbound({ chatId: 'user-1', userId: 'user-1', kind: 'dm', text: '批准', messageId: 'adopted-approval' })
     assert.deepEqual(await approval, { behavior: 'allow' })
@@ -203,7 +204,7 @@ test('Chat 命令等待审批时，回答可越过命令队列', async t => {
   const services = {
     sessionController: { resolveAgent: async () => ({ agent: {} }) },
     commands: { execute: async () => {
-      const answer = await setup.handlers['approval/request']({ session: { id: setup.dmSessionId }, toolName: 'read_file', reason: 'test' }, () => Promise.resolve('fallback'))
+      const answer = await setup.handlers['approval/request']({ session: { id: setup.dmSessionId }, toolName: 'read_file', reason: 'test' }, () => new Promise(() => {}))
       assert.deepEqual(answer, { behavior: 'allow' })
       return { result: { kind: 'success', text: '审批命令完成' } }
     } },
@@ -345,6 +346,7 @@ test('允许所有私聊时审批留在原聊天，不再因未写入白名单�
     await waitFor(() => sent.some((item) => item.text.includes('IM 助理已连接')))
 
     let settled
+    let hostPrompted = false
     const pending = handlers['approval/request']({
       agent: {
         id: dmSessionId,
@@ -358,10 +360,14 @@ test('允许所有私聊时审批留在原聊天，不再因未写入白名单�
       },
       toolName: 'bash',
       callId: 'public-tool',
-    }, async () => assert.fail('IM 会话不应交回网页'))
+    }, () => {
+      // 原生提示照常出现在网页上；IM 与它并行，谁先答用谁。
+      hostPrompted = true
+      return new Promise(() => {})
+    })
     pending.then((value) => { settled = value })
     await waitFor(() => sent.some((item) => item.text.includes('操作参数')))
-    assert.equal(sent.some((item) => item.text.includes('网页端')), false)
+    assert.equal(hostPrompted, true, '原生审批提示必须照常交给宿主，不能被 IM 接管吞掉')
     inbound({ chatId: 'user-1', userId: 'user-1', text: '批准', kind: 'dm', messageId: 'public-approve' })
     await waitFor(() => settled !== undefined)
     assert.equal(settled, 'allowed-once')
@@ -428,7 +434,7 @@ for (const eventType of ['tool/call', 'tool/code-dispatch-start', 'tool/ptc-disp
     session.append(eventType, { [key]: 'other-call', rootCallId: 'root', parentCallId: 'root', name: 'bash', arguments: { command: 'wrong-command' } })
     const before = session.snapshotEvents()
     try {
-      const pending = handlers['approval/request']({ agent: { id: dmSessionId, session }, toolName: 'bash', callId: 'real-call' }, async () => 'browser-owned')
+      const pending = handlers['approval/request']({ agent: { id: dmSessionId, session }, toolName: 'bash', callId: 'real-call' }, () => new Promise(() => {}))
       await waitFor(() => sent.length > 0)
       assert.equal(sent.some(item => item.text.includes('npm test')), true)
       assert.equal(sent.some(item => item.text.includes('wrong-command')), false)
@@ -450,7 +456,7 @@ for (const eventType of ['tool/code-dispatch-start', 'tool/ptc-dispatch-start'])
           { type: eventType, data: { subCallId: 'other', name: 'bash', arguments: { command: 'wrong-command' } } },
         ] } },
         toolName: 'bash', callId: 'nested',
-      }, async () => 'browser-owned')
+      }, () => new Promise(() => {}))
       await waitFor(() => sent.some(item => item.text.includes('npm test')))
       assert.equal(sent.some(item => item.text.includes('wrong-command')), false)
       inbound({ chatId: 'user-1', userId: 'user-1', text: '批准', kind: 'dm', messageId: 'nested-approval' })
@@ -470,7 +476,7 @@ test('白名单用户可通过命令；群聊和私聊都不再交回网页', as
     const groupPending = handlers['approval/request']({
       agent: { id: groupSessionId, session: { id: groupSessionId, events: [] } },
       toolName: 'bash',
-    }, async () => assert.fail('群聊审批不应交回网页'))
+    }, () => new Promise(() => {}))
     groupPending.then((value) => { groupSettled = value })
     await waitFor(() => sent.some((item) => item.chatId === 'chat-9' && item.text.includes('bash')))
     assert.equal(sent.some((item) => item.text.includes('网页端')), false)
@@ -493,7 +499,7 @@ test('白名单用户可通过命令；群聊和私聊都不再交回网页', as
       toolName: 'bash',
       callId: 'call-1',
       reason: '需要读取当前目录',
-    }, async () => assert.fail('私聊审批不应交回网页'))
+    }, () => new Promise(() => {}))
     dmPending.then((value) => { dmSettled = value })
     await waitFor(() => sent.some((item) => item.chatId === 'user-1' && item.text.includes('操作参数')))
 
@@ -530,7 +536,7 @@ test('Discord 式私聊用频道号作 chatId 时，仍按发言人在原聊天�
       },
       toolName: 'bash',
       callId: 'call-dm',
-    }, async () => 'browser-owned')
+    }, () => new Promise(() => {}))
     await waitFor(() => sent.some((item) => item.chatId === 'channel-9' && item.text.includes('操作参数')))
     assert.equal(sent.some((item) => item.text.includes('网页端')), false)
     inbound({ chatId: 'channel-9', userId: 'user-1', text: '批准', kind: 'dm', messageId: 'yes' })
@@ -552,7 +558,7 @@ test('允许所有私聊时，未写入白名单的当前用户仍在原聊天�
       },
       toolName: 'bash',
       callId: 'call-all',
-    }, async () => 'browser-owned')
+    }, () => new Promise(() => {}))
     await waitFor(() => sent.some((item) => item.chatId === 'user-1' && item.text.includes('操作参数')))
     assert.equal(sent.some((item) => item.text.includes('网页端')), false)
     inbound({ chatId: 'user-1', userId: 'user-1', text: '批准', kind: 'dm', messageId: 'yes' })
@@ -568,7 +574,7 @@ async function flushUntil(check, spins = 40) {
   throw new Error('flushUntil 超时')
 }
 
-test('未答复的审批不会进入下一轮，到期按取消结束', async (t) => {
+test('未答复的审批不会进入下一轮，IM 到期后仍等原生提示', async (t) => {
   t.mock.timers.enable({ apis: ['setTimeout'] })
   const { engine, inbound, sent, handlers, dmSessionId, ctx } = makeEngine(t)
   ctx.agents.get = () => ({ followup() { throw new Error('不应把审批期间的消息送进下一轮') } })
@@ -584,15 +590,83 @@ test('未答复的审批不会进入下一轮，到期按取消结束', async (t
       },
       toolName: 'bash',
       callId: 'wait',
-    }, async () => assert.fail('超时不应交回网页'))
-    await flushUntil(() => sent.some((item) => item.text.includes('分钟内未回复将取消')))
+    }, () => new Promise(() => {}))
+    let settled
+    pending.then((value) => { settled = value })
+    await flushUntil(() => sent.some((item) => item.text.includes('这里将不再接受回答')))
     inbound({ chatId: 'user-1', userId: 'user-1', text: 'can you repeat that in English?', kind: 'dm', messageId: 'later' })
     await flushUntil(() => sent.some((item) => item.text.includes('还有未完成的审批')))
     assert.equal(sent.some((item) => item.text.includes('消息处理失败')), false)
     t.mock.timers.tick(5 * 60 * 1000)
-    assert.equal(await pending, 'cancelled')
-    assert.equal(sent.some((item) => item.text.includes('审批已超时，这次未执行')), true)
+    await flushUntil(() => sent.some((item) => item.text.includes('审批已超时，这次未执行')))
+    // IM 只是不再收回答；原生提示还在，不能替网页那边按取消收口。
+    assert.equal(settled, undefined, 'IM 超时后审批必须继续等原生提示')
     assert.equal(sent.some((item) => item.text.includes('已拒绝')), false)
+  } finally {
+    engine.dispose()
+  }
+})
+
+test('审批先由网页答：IM 只收到一条已结算提示，不再挂着等', async (t) => {
+  const { engine, sent, handlers, dmSessionId } = makeEngine(t)
+  engine.addAllowed('telegram', 'user-1')
+  try {
+    let answerHost
+    const hostAnswer = new Promise((resolve) => { answerHost = resolve })
+    const pending = handlers['approval/request']({
+      agent: {
+        id: dmSessionId,
+        session: {
+          id: dmSessionId,
+          events: [{ type: 'tool/call', data: { callId: 'web-first', name: 'bash', arguments: JSON.stringify({ command: 'pwd' }) } }],
+        },
+      },
+      toolName: 'bash',
+      callId: 'web-first',
+    }, () => hostAnswer)
+    // IM 提示照常发出去，但结论由网页那边先给。
+    await waitFor(() => sent.some((item) => item.text.includes('操作参数')))
+    assert.equal(engine.broker.has(dmSessionId), true)
+    answerHost('allowed-once')
+    assert.equal(await pending, 'allowed-once')
+    await waitFor(() => sent.some((item) => item.text.includes('该审批已在网页处理。')))
+    assert.equal(engine.broker.has(dmSessionId), false, '网页结算后 IM 侧必须清掉，不能再接受回答')
+  } finally {
+    engine.dispose()
+  }
+})
+
+test('审批先由 IM 答：原生提示被撤销，且不改动调用方传进来的 signal', async (t) => {
+  const { engine, inbound, sent, handlers, dmSessionId } = makeEngine(t)
+  engine.addAllowed('telegram', 'user-1')
+  const controller = new AbortController()
+  const req = {
+    agent: {
+      id: dmSessionId,
+      session: {
+        id: dmSessionId,
+        events: [{ type: 'tool/call', data: { callId: 'im-first', name: 'bash', arguments: JSON.stringify({ command: 'pwd' }) } }],
+      },
+    },
+    toolName: 'bash',
+    callId: 'im-first',
+    signal: controller.signal,
+  }
+  let hostDismissed = false
+  try {
+    const pending = handlers['approval/request'](req, () => new Promise((_, reject) => {
+      // 宿主的提示挂在 request.signal 上：IM 结算时它应该被 abort，而不是留在屏幕上。
+      req.signal.addEventListener('abort', () => {
+        hostDismissed = true
+        reject(new Error('dismissed'))
+      }, { once: true })
+    }))
+    await waitFor(() => sent.some((item) => item.text.includes('操作参数')))
+    inbound({ chatId: 'user-1', userId: 'user-1', text: '批准', kind: 'dm', messageId: 'im-first-approve' })
+    assert.equal(await pending, 'allowed-once')
+    assert.equal(hostDismissed, true, 'IM 结算后原生提示必须被撤掉')
+    assert.equal(req.signal, controller.signal, '调用方的 signal 不能在请求结束后被换掉')
+    assert.equal(controller.signal.aborted, false)
   } finally {
     engine.dispose()
   }
@@ -605,7 +679,7 @@ test('旧版审批请求仍返回旧格式', async (t) => {
     const pending = handlers['approval/request']({
       session: { id: dmSessionId },
       toolName: 'legacy-tool',
-    }, async () => ({ behavior: 'fallback' }))
+    }, () => new Promise(() => {}))
     await waitFor(() => sent.some((item) => item.text.includes('legacy-tool')))
     inbound({ chatId: 'user-1', userId: 'user-1', text: '拒绝', kind: 'dm', messageId: 'legacy-deny' })
     assert.deepEqual(await pending, { behavior: 'reject' })
@@ -631,7 +705,7 @@ test('账号配置重载会显式取消该账号等待中的工具审批', async
       },
       toolName: 'bash',
       callId: 'reload-tool',
-    }, async () => 'browser-owned')
+    }, () => new Promise(() => {}))
     await waitFor(() => sent.some((item) => item.text.includes('操作参数')))
 
     await engine.reloadChannel('telegram')
@@ -657,7 +731,7 @@ test('账号配置重载会显式取消该账号等待中的结构化问题', as
   }
 })
 
-test('审批参数读不到时仍在聊天里收决定，不再交回网页', async (t) => {
+test('审批参数读不到时仍在聊天里收决定，原生提示也保留', async (t) => {
   const missing = makeEngine(t)
   missing.engine.addAllowed('telegram', 'user-1')
   try {
@@ -666,7 +740,7 @@ test('审批参数读不到时仍在聊天里收决定，不再交回网页', as
       agent: { id: missing.dmSessionId, session: { id: missing.dmSessionId, events: [] } },
       toolName: 'bash',
       callId: 'missing-call',
-    }, async () => assert.fail('IM 会话不应交回网页'))
+    }, () => new Promise(() => {}))
     pending.then((value) => { settled = value })
     await waitFor(() => missing.sent.some((item) => item.text.includes('参数暂时无法读取')))
     missing.inbound({ chatId: 'user-1', userId: 'user-1', text: '批准', kind: 'dm', messageId: 'missing-approve' })
@@ -677,13 +751,14 @@ test('审批参数读不到时仍在聊天里收决定，不再交回网页', as
   }
 })
 
-test('审批提示发送失败时按拒绝处理，不再交回网页', async (t) => {
+test('审批提示发送失败时交回原生提示，不再把用户按拒绝处理', async (t) => {
   const failed = makeEngine(t, undefined, async (_chatId, text, sent) => {
     sent.push({ chatId: 'user-1', text })
     if (text.includes('DeepSeek Harness 需要你的审批')) throw new Error('offline')
   })
   failed.engine.addAllowed('telegram', 'user-1')
   try {
+    // IM 发不出去，但网页上的原生提示还在：结论由宿主给，不能替用户拒绝。
     const outcome = await failed.handlers['approval/request']({
       agent: {
         id: failed.dmSessionId,
@@ -697,8 +772,8 @@ test('审批提示发送失败时按拒绝处理，不再交回网页', async (t
       },
       toolName: 'bash',
       callId: 'call-offline',
-    }, async () => assert.fail('IM 会话不应交回网页'))
-    assert.equal(outcome, 'rejected')
+    }, async () => 'browser-owned')
+    assert.equal(outcome, 'browser-owned')
     assert.equal(failed.sent.filter((item) => item.text.includes('DeepSeek Harness 需要你的审批')).length, 2)
   } finally {
     failed.engine.dispose()
@@ -848,7 +923,7 @@ test('结构化问题按顺序在 IM 中回答，且问题优先于审批关键�
       },
       toolName: 'bash',
       callId: 'call-2',
-    }, async () => 'browser-owned')
+    }, () => new Promise(() => {}))
     approvalPending.then((value) => { approvalSettled = value })
     await sleep(30)
     assert.equal(sent.some((item) => item.text.includes('npm test')), false)
@@ -888,9 +963,9 @@ test('同会话并发审批按 FIFO 展示并分别解析决定', async (t) => {
     callId,
   })
   try {
-    const first = handlers['approval/request'](request('call-first', 'first-command'), async () => 'first-browser')
+    const first = handlers['approval/request'](request('call-first', 'first-command'), () => new Promise(() => {}))
     await waitFor(() => sent.some((item) => item.text.includes('first-command')))
-    const second = handlers['approval/request'](request('call-second', 'second-command'), async () => 'second-browser')
+    const second = handlers['approval/request'](request('call-second', 'second-command'), () => new Promise(() => {}))
     await sleep(30)
     assert.equal(sent.some((item) => item.text.includes('second-command')), false)
 
@@ -922,13 +997,14 @@ test('并发第二个审批发送失败不会取消第一个审批', async (t) =
     callId,
   })
   try {
-    const first = setup.handlers['approval/request'](request('call-first', 'first-command'), async () => assert.fail('IM 会话不应交回网页'))
+    const first = setup.handlers['approval/request'](request('call-first', 'first-command'), () => new Promise(() => {}))
     await waitFor(() => setup.sent.some((item) => item.text.includes('first-command')))
-    const second = setup.handlers['approval/request'](request('call-second', 'second-command'), async () => assert.fail('IM 会话不应交回网页'))
+    // 第二个提示发不出去：不能替用户拒绝，交回原生提示（这里由 next 代表网页决定）。
+    const second = setup.handlers['approval/request'](request('call-second', 'second-command'), async () => 'browser-owned')
 
     setup.inbound({ chatId: 'user-1', userId: 'user-1', text: '批准', kind: 'dm', messageId: 'approve-before-failure' })
     assert.equal(await first, 'allowed-once')
-    assert.equal(await second, 'rejected')
+    assert.equal(await second, 'browser-owned')
   } finally {
     setup.engine.dispose()
   }
@@ -1121,7 +1197,7 @@ test('审批提示发送途中取消会立即返回，并在发送结束后标�
       toolName: 'bash',
       callId: 'abort-send',
       signal: controller.signal,
-    }, async () => 'browser-owned')
+    }, () => new Promise(() => {}))
     await promptStarted
     controller.abort(new Error('approval stopped'))
     assert.equal(await Promise.race([
@@ -1203,7 +1279,7 @@ test('命令关闭不影响准入、普通消息和白名单工具审批', async
     inbound({ chatId: 'user-1', userId: 'user-1', kind: 'dm', text: '/help', messageId: 'policy-override' })
     await waitFor(() => sent.some(item => item.text.includes('IM 助理已连接')))
     policy.dm.enabled = false
-    const request = handlers['approval/request']({ session: { id: dmSessionId }, toolName: 'read_file', reason: 'test' }, () => Promise.resolve('fallback'))
+    const request = handlers['approval/request']({ session: { id: dmSessionId }, toolName: 'read_file', reason: 'test' }, () => new Promise(() => {}))
     await waitFor(() => engine.broker.has(dmSessionId))
     inbound({ chatId: 'user-1', userId: 'user-1', kind: 'dm', text: '批准', messageId: 'policy-approval' })
     assert.deepEqual(await request, { behavior: 'allow' })
@@ -1361,14 +1437,14 @@ test('审批按钮重验操作者且不可批准下一次请求，命令关闭�
     buttons.push(choices)
   }
   const req = { session: { id: f.dmSessionId }, toolName: 'read' }
-  const first = f.handlers['approval/request'](req, async () => 'fallback')
+  const first = f.handlers['approval/request'](req, () => new Promise(() => {}))
   await waitFor(() => f.engine.broker.isReady(f.dmSessionId))
   const token = buttons[0][0].token
   await f.inbound({ chatId: 'user-1', userId: 'other', text: '', kind: 'dm', actionToken: token })
   assert.equal(f.engine.broker.isReady(f.dmSessionId), true)
   await f.inbound({ chatId: 'user-1', userId: 'user-1', text: '', kind: 'dm', actionToken: token, messageId: 'approval-answer' })
   assert.deepEqual(await first, { behavior: 'allow' })
-  const second = f.handlers['approval/request'](req, async () => 'fallback')
+  const second = f.handlers['approval/request'](req, () => new Promise(() => {}))
   await waitFor(() => buttons.length === 2 && f.engine.broker.isReady(f.dmSessionId))
   await f.inbound({ chatId: 'user-1', userId: 'user-1', text: '', kind: 'dm', actionToken: token })
   assert.equal(f.engine.broker.isReady(f.dmSessionId), true)

@@ -15,6 +15,8 @@ import type { ChannelId, SessionRecord } from './engine/session-id.js'
 import { SessionMapStore } from './engine/session-store.js'
 import { createFileVault, createServiceVault, credentialRef, type CredentialService, type CredentialVault } from './engine/credentials.js'
 import { ImEngine } from './engine/gateway.js'
+import { API_BASE, API_PREFIX } from './identity.js'
+import { parseNotifyEvents, type NotifyEvents, type NotifyTarget, type ResolvedNotifyTarget } from './engine/session-notify.js'
 import { SeenStore } from './engine/seen-store.js'
 import { clearWeixinLogin, persistWeixinLogin, readLegacyWeixinBotToken, readWeixinAllowedUserId } from './channels/weixin.js'
 import { normalizeAssistantModel, normalizePermission, normalizeWorkspacePath, type AssistantModel, type PermissionPreset } from './engine/assistant-settings.js'
@@ -264,6 +266,13 @@ export class ChannelManager {
   private readonly ctx: Context
   private readonly engineConfig: EngineConfig
   private readonly hostUpdateDisabled: boolean
+  private readonly notifyNonIm: boolean
+  private readonly notifyMinIntervalMs: number
+  private readonly notifySettleMs: number
+  private readonly notifyBodyChars: number
+  private readonly notifySubagent: boolean
+  private readonly notifyDefaultDetailed: boolean
+  private readonly notifyHistoryTurns: number
   private store: Persisted = { channels: {}, allowlist: {}, pending: {} }
   private readonly running = new Map<string, ChannelAdapter>()
   private readonly proxyUrlCache = new Map<string, string>()
@@ -274,11 +283,34 @@ export class ChannelManager {
   // dispose 后阻止 initEnabled/startOne 再拉起渠道，避免插件重载时新旧双实例并存
   private disposed = false
 
-  constructor(options: { ctx: Context; stateDir: string; log: (line: string) => void; engineConfig: EngineConfig; hostUpdateDisabled?: boolean }) {
+  constructor(options: {
+    ctx: Context
+    stateDir: string
+    log: (line: string) => void
+    engineConfig: EngineConfig
+    hostUpdateDisabled?: boolean
+    /** 关掉后不再为非 IM 会话接线通知器，`/notify` 也明确回不支持。 */
+    notifyNonIm?: boolean
+    notifyMinIntervalMs?: number
+    notifySettleMs?: number
+    notifyBodyChars?: number
+    notifySubagent?: boolean
+    /** 账号级默认：所有会话都按详细渲染（`notifyVerbosity: detail`）。 */
+    notifyDefaultDetailed?: boolean
+    /** 详细模式附带的最近轮数。 */
+    notifyHistoryTurns?: number
+  }) {
     this.ctx = options.ctx
     this.engineConfig = options.engineConfig
     this.stateDir = options.stateDir
     this.hostUpdateDisabled = options.hostUpdateDisabled === true
+    this.notifyNonIm = options.notifyNonIm !== false
+    this.notifyMinIntervalMs = Math.max(0, options.notifyMinIntervalMs ?? 5_000)
+    this.notifySettleMs = Math.max(0, options.notifySettleMs ?? 1_200)
+    this.notifyBodyChars = Math.max(50, options.notifyBodyChars ?? 600)
+    this.notifySubagent = options.notifySubagent === true
+    this.notifyDefaultDetailed = options.notifyDefaultDetailed === true
+    this.notifyHistoryTurns = Math.max(0, Math.floor(options.notifyHistoryTurns ?? 3))
     this.file = join(options.stateDir, 'channels.json')
     this.sessions = new SessionMapStore(join(options.stateDir, 'sessions.json'))
     this.log = options.log
@@ -295,7 +327,22 @@ export class ChannelManager {
     this.engine = new ImEngine(options.ctx, this.sessions, seen, options.engineConfig, options.log, (accountId, msg) => {
       this.requestAuthorization(accountId, msg)
       return replyText('未授权：请管理员在设置 → IM助理 中批准你的访问。')
-    }, (accountId) => this.accountEngineConfig(accountId), (accountId) => this.store.channels[accountId]?.privateAccess === 'all' ? 'all' : 'approved', (accountId) => normalizeCommandPermissions(this.store.channels[accountId]?.commandPermissions), join(options.stateDir, 'deferred-delivery.json'), undefined, join(options.stateDir, 'topic-titles.json'))
+    }, (accountId) => this.accountEngineConfig(accountId), (accountId) => this.store.channels[accountId]?.privateAccess === 'all' ? 'all' : 'approved', (accountId) => normalizeCommandPermissions(this.store.channels[accountId]?.commandPermissions), join(options.stateDir, 'deferred-delivery.json'), undefined, join(options.stateDir, 'topic-titles.json'), this.notifyNonIm ? {
+      // 非 IM 会话（网页/桌面发起）没有对话窗口，动态只能靠主动推送；目标按账号配置解析。
+      resolveTarget: () => this.notifyTarget(),
+      control: {
+        status: (channelId) => this.notifyStatus(channelId),
+        set: (channelId, patch) => this.setNotify(channelId, patch),
+      },
+      events: () => this.notifyEvents(),
+      minIntervalMs: this.notifyMinIntervalMs,
+      settleMs: this.notifySettleMs,
+      bodyChars: this.notifyBodyChars,
+      includeSubagent: this.notifySubagent,
+      detailFile: join(options.stateDir, 'notify-detail.json'),
+      defaultDetailed: this.notifyDefaultDetailed,
+      historyTurns: this.notifyHistoryTurns,
+    } : undefined)
     for (const [channelId, users] of Object.entries(this.store.allowlist)) {
       for (const userId of users) this.engine.addAllowed(channelId, userId)
     }
@@ -421,6 +468,92 @@ export class ChannelManager {
       groups.get(this.platformOf(item.channel, this.store.channels[item.channel]))?.sessions.push(item)
     }
     return [...groups.values()].filter((group) => group.sessions.length > 0)
+  }
+
+  /**
+   * 承担非 IM 会话推送的账号。
+   *
+   * 只有「运行中 + 渠道实现了通知投递 + 解析得出目标 + 没被 /notify off 关掉」
+   * 的账号参与；多账号时取第一个，避免同一条动态在几个机器人之间重复推送。
+   */
+  private notifyAccount(): [string, ChannelState] | undefined {
+    for (const [accountId, state] of Object.entries(this.store.channels)) {
+      if (!state || state.config?.notifyEnabled === '0') continue
+      if (!this.running.get(accountId)?.sendNotification) continue
+      if (!this.resolveNotifyChat(accountId, state)) continue
+      return [accountId, state]
+    }
+    return undefined
+  }
+
+  private notifyTarget(): ResolvedNotifyTarget | undefined {
+    if (this.disposed) return undefined
+    const found = this.notifyAccount()
+    if (!found) return undefined
+    const [accountId, state] = found
+    const channel = this.running.get(accountId)
+    const chat = this.resolveNotifyChat(accountId, state)
+    if (!channel?.sendNotification || !chat) return undefined
+    return { channel, target: { channelId: accountId, chatId: chat.chatId, kind: chat.kind } }
+  }
+
+  /**
+   * 推送目标的解析顺序：显式配置 → 机器人主人 → 白名单首个用户 → 最近登记的聊天。
+   *
+   * 显式配置用 `g:` 前缀区分群聊，和 QQ 渠道的 chatId 编码一致，重启后仍能路由。
+   */
+  private resolveNotifyChat(accountId: string, state: ChannelState): { chatId: string; kind: 'dm' | 'group' } | undefined {
+    const explicit = state.config?.notifyChatId?.trim()
+    if (explicit) return explicit.startsWith('g:') ? { chatId: explicit, kind: 'group' } : { chatId: explicit, kind: 'dm' }
+    const owner = state.config?.ownerOpenId?.trim()
+    if (owner) return { chatId: owner, kind: 'dm' }
+    const allowed = this.store.allowlist[accountId]?.find(item => item.trim())
+    if (allowed) return { chatId: allowed, kind: 'dm' }
+    const record = this.sessions.list().find(item => item.channel === accountId && !item.detached)
+    if (record) return { chatId: record.chatId, kind: record.kind }
+    return undefined
+  }
+
+  private notifyStatus(channelId: string): { supported: boolean; enabled: boolean; target?: NotifyTarget } {
+    const state = this.store.channels[channelId]
+    if (!state) return { supported: false, enabled: false }
+    const chat = this.resolveNotifyChat(channelId, state)
+    return {
+      supported: this.notifyNonIm && typeof this.running.get(channelId)?.sendNotification === 'function',
+      enabled: state.config?.notifyEnabled !== '0',
+      ...(chat ? { target: { channelId, chatId: chat.chatId, kind: chat.kind } } : {}),
+    }
+  }
+
+  private setNotify(channelId: string, patch: { chatId?: string; kind?: 'dm' | 'group'; enabled?: boolean; reset?: boolean }): { ok: boolean; error?: string } {
+    const state = this.store.channels[channelId]
+    if (!state) return { ok: false, error: replyText('账号不存在') }
+    const previous = state.config
+    const config = { ...(previous ?? {}) }
+    if (patch.reset) {
+      delete config.notifyChatId
+      delete config.notifyEnabled
+    }
+    if (patch.chatId !== undefined) {
+      const chatId = patch.chatId.trim()
+      if (!chatId) delete config.notifyChatId
+      else config.notifyChatId = patch.kind === 'group' && !chatId.startsWith('g:') ? `g:${chatId}` : chatId
+    }
+    if (patch.enabled !== undefined) config.notifyEnabled = patch.enabled ? '1' : '0'
+    state.config = config
+    try {
+      this.flush()
+    } catch {
+      state.config = previous
+      return { ok: false, error: replyText('保存失败，请查看本机日志。') }
+    }
+    this.log(`[notify] ${channelId} 推送配置已更新`)
+    return { ok: true }
+  }
+
+  private notifyEvents(): NotifyEvents {
+    const found = this.notifyAccount()
+    return parseNotifyEvents(found ? found[1].config?.notifyEvents : undefined)
   }
 
   async connect(id: ChannelId, config?: Record<string, string>, settings?: Record<string, unknown>): Promise<{ ok: boolean; error?: string; accountId?: string; created?: boolean; newIdentity?: boolean }> {
@@ -608,7 +741,7 @@ export class ChannelManager {
       }
       try {
         // 路由段统一从插件前缀之后开始，身份认证只由下方入口负责。
-        const parts = ('/dsh-im-connect/api' + path).split('/').filter(Boolean)
+        const parts = (`/${API_PREFIX}/api` + path).split('/').filter(Boolean)
         if (parts[2] === 'sidebar-entry' && parts.length === 3) {
           if (method === 'GET' || method === 'HEAD') {
             send(200, method === 'HEAD' ? undefined : { ok: true, enabled: this.getSidebarEntry() })
@@ -831,7 +964,7 @@ export class ChannelManager {
       }
     }
 
-    const basePath = '/api/dsh-im-connect'
+    const basePath = API_BASE
     const dispose = webServer.register({
       kind: 'prefix',
       path: basePath,
@@ -865,7 +998,7 @@ export class ChannelManager {
       },
     })
     if (typeof dispose === 'function') this.apiDisposers.push(dispose)
-    this.log('[manager] API 已注册 /api/dsh-im-connect')
+    this.log(`[manager] API 已注册 ${API_BASE}`)
   }
 
   disposeApi(): void {

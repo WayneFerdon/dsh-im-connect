@@ -401,7 +401,8 @@ test('QQ Bot 按官方协议获取网关并在 Hello 后鉴权', async () => {
     sockets[0].onmessage?.({ data: JSON.stringify({ op: 10, d: { heartbeat_interval: 60_000 } }) })
     assert.deepEqual(sockets[0].sent, [{
       op: 2,
-      d: { token: 'QQBot test-token', intents: 1 << 25, shard: [0, 1] },
+      // 1<<25 群/单聊消息 + 1<<26 按钮回调（INTERACTION_CREATE）。
+      d: { token: 'QQBot test-token', intents: (1 << 25) | (1 << 26), shard: [0, 1] },
     }])
     assert.deepEqual(JSON.parse(requests[0].init.body), { appId: 'app', clientSecret: 'secret' })
   } finally {

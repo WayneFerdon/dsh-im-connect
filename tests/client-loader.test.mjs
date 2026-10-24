@@ -1,5 +1,6 @@
 import assert from 'node:assert/strict'
 import { readFileSync } from 'node:fs'
+import { PACKAGE_NAME } from '../lib/identity.js'
 import test from 'node:test'
 import vm from 'node:vm'
 import React from 'react'
@@ -15,7 +16,7 @@ test('lib/client.js 经 ModuleLoader 注册完整包名，工厂不向宿主要 
   vm.createContext(sandbox)
   vm.runInContext(source, sandbox, { filename: 'lib/client.js' })
   assert.equal(loaded.length, 1)
-  assert.equal(loaded[0].id, '@michengai/dsh-im-connect')
+  assert.equal(loaded[0].id, PACKAGE_NAME)
   const required = []
   const hostModule = new Proxy({}, { get: () => function HostExport() { return null } })
   const exports = loaded[0].factory((id) => {

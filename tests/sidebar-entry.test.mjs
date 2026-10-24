@@ -5,6 +5,7 @@ import { tmpdir } from 'node:os'
 import { createServer } from 'node:http'
 import test from 'node:test'
 import { ChannelManager } from '../lib/manager.js'
+import { API_BASE, PACKAGE_NAME } from '../lib/identity.js'
 
 test('侧边栏入口配置：管理器方法、持久化与 HTTP API', async () => {
   const temporary = await mkdtemp(join(tmpdir(), 'dsh-im-sidebar-test-'))
@@ -74,7 +75,7 @@ test('侧边栏入口配置：管理器方法、持久化与 HTTP API', async ()
 
     const server = createServer((req, res) => route.handler(req, res))
     await new Promise((resolve) => server.listen(0, '127.0.0.1', resolve))
-    const baseUrl = `http://127.0.0.1:${server.address().port}/api/dsh-im-connect/sidebar-entry`
+    const baseUrl = `http://127.0.0.1:${server.address().port}${API_BASE}/sidebar-entry`
     const headers = { 'content-type': 'application/json', 'x-dsh-im-connect-client': '1' }
 
     try {
@@ -245,7 +246,7 @@ test('客户端侧边栏入口与 bundle.config 开关槽位生命周期', async
   // 执行 bundle config 注入
   slotInjections.get('plugins.bundle.config')()
   assert.ok(slotRegistrations.has('plugins.bundle.config'))
-  assert.equal(slotRegistrations.get('plugins.bundle.config').meta.key, '@michengai/dsh-im-connect')
+  assert.equal(slotRegistrations.get('plugins.bundle.config').meta.key, PACKAGE_NAME)
 
   // 触发 sidebar.panellist 槽位注入（代表宿主支持侧边栏）
   assert.ok(slotInjections.has('sidebar.panellist'))

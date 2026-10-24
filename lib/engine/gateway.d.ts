@@ -2,6 +2,7 @@ import { type CommandPermissions } from './command-permissions.js';
 import type { Context } from '@deepseek-ai/cordis';
 import { SeenStore } from './seen-store.js';
 import { SessionMapStore } from './session-store.js';
+import { type NotifyControl, type NotifyEvents, type ResolvedNotifyTarget } from './session-notify.js';
 import type { ChannelAdapter, EngineConfig, ImMessage } from './types.js';
 /** 一次回复投递的收口状态，由 {@link Gateway.deliver} 就地填写。 */
 export interface DeliveryOutcome {
@@ -27,6 +28,25 @@ export interface DeliveryOutcome {
  * 请求可能已经落地。这些都保持「送达未知」，只由用户用 `/delivery retry` 决定。
  */
 export declare function isDefiniteSendFailure(error: unknown): boolean;
+/**
+ * 非 IM 会话通知的接线。目标解析交给管理器（账号配置在它手里），
+ * 会话归属判定留在引擎内部，避免两边对「有没有 IM 绑定」理解不一致。
+ */
+export interface NotifyWiring {
+    resolveTarget(): ResolvedNotifyTarget | undefined;
+    control?: NotifyControl;
+    events?(): NotifyEvents;
+    minIntervalMs?: number;
+    settleMs?: number;
+    bodyChars?: number;
+    includeSubagent?: boolean;
+    /** 详细模式名单文件；缺省只在进程内生效。 */
+    detailFile?: string;
+    /** 账号级默认：所有会话按详细渲染。 */
+    defaultDetailed?: boolean;
+    /** 详细模式附带的最近轮数。 */
+    historyTurns?: number;
+}
 export declare class ImEngine {
     private readonly ctx;
     private readonly store;
@@ -74,11 +94,13 @@ export declare class ImEngine {
     /** 话题名回写状态：默认一个话题只命名一次。 */
     private readonly topicTitles;
     private readonly topicWrites;
+    private readonly notifier?;
+    private readonly notifyControl?;
     /**
      * @param sendRetryDelaysMs 分片发送退避表；测试可传 `[0]` 关闭等待。
      * @param topicTitleFile 话题名状态文件；缺省只在进程内去重。
      */
-    constructor(ctx: Context, store: SessionMapStore, seen: SeenStore, config: EngineConfig, log: (line: string) => void, onUnauthorized?: ((channelId: string, msg: ImMessage) => string) | undefined, resolveConfig?: (channelId: string) => EngineConfig, resolvePrivateAccess?: (channelId: string) => 'approved' | 'all', resolveCommandPermissions?: (channelId: string) => CommandPermissions, deliveryFile?: string, sendRetryDelaysMs?: readonly number[], topicTitleFile?: string);
+    constructor(ctx: Context, store: SessionMapStore, seen: SeenStore, config: EngineConfig, log: (line: string) => void, onUnauthorized?: ((channelId: string, msg: ImMessage) => string) | undefined, resolveConfig?: (channelId: string) => EngineConfig, resolvePrivateAccess?: (channelId: string) => 'approved' | 'all', resolveCommandPermissions?: (channelId: string) => CommandPermissions, deliveryFile?: string, sendRetryDelaysMs?: readonly number[], topicTitleFile?: string, notify?: NotifyWiring);
     renameSession(sessionId: string, title: string): boolean;
     removeSession(sessionId: string): Promise<boolean>;
     cleanupMissingSession(sessionId: string): Promise<boolean>;
@@ -105,14 +127,47 @@ export declare class ImEngine {
     private recoverDelivery;
     private recoverDeliveries;
     private deliveryCommand;
+    /**
+     * `/notify`：查看或调整「非 IM 会话动态」的推送目标。
+     *
+     * 默认目标是机器人主人；`/notify here` 把当前聊天显式设为目标，是因为群聊
+     * 和私聊的 openid 不同，用户不该被迫去猜自己的 openid。
+     */
+    private notifyCommand;
+    /**
+     * `/detail`：按会话切换通知的详细程度。
+     *
+     * 与 tlnotify 的 `detail` / `detail off` 同一语义，只是没有按钮——入口是命令。
+     * 不传会话时优先用当前聊天绑定的会话；网页会话则用通知里的短 id。
+     */
+    private detailCommand;
     private handleCommand;
     private takeMergedMessages;
     private inject;
     private cancelInputs;
+    /** 宿主会话对象上可能带标题；拿不到就让通知退回会话短 ID。 */
+    private sessionTitleOf;
     private approvalVerdict;
+    /**
+     * @param tokenSession 按钮卡片登记的会话：通知路径上的审批没有绑定，只能按它结算。
+     */
     private answerApproval;
+    /**
+     * 把一张按钮卡片推到通知目标上（非 IM 会话的等待类请求）。
+     *
+     * 只在**私聊**里挂：群聊拿不到点击者身份，按钮一挂上等于人人可批。
+     * 返回 false 时调用方退回纯文字提醒。
+     */
+    private pushNotifyChoices;
     private onApproval;
     private handleApproval;
+    /**
+     * 非 IM 会话的审批（提权、工具调用）：通知上挂按钮，点了就在 IM 里结算。
+     *
+     * 与 tlnotify 的 `InteractionBridge` 同一手法——网页上的原生提示照常挂着，
+     * 谁先答算谁；按钮没送出去（群聊目标、渠道不支持）才退回「只提醒」。
+     */
+    private bridgeRemoteApproval;
     private onUserQuestions;
     /**
      * DSH 0.1.1-rc.2 exposes a mutable provider behind a stable service.ask.
@@ -157,8 +212,11 @@ export declare class ImEngine {
      */
     private sendChunk;
     private formatQuestion;
+    private questionDeliveryText;
     private deliverQuestionInteraction;
     private announceApprovalTimedOut;
+    /** 宿主原生提示先答了：把 IM 里那张还挂着的卡片收掉，别让用户白点。 */
+    private announceSettledInWeb;
     private announceInteractionCancelled;
     /** 同一条提示失败后再发一次。微信正文和问题撞车时，第一次会失败，排空后的重试仍可在聊天里回答。 */
     private retryInteraction;

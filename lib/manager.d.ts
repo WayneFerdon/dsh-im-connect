@@ -111,6 +111,13 @@ export declare class ChannelManager {
     private readonly ctx;
     private readonly engineConfig;
     private readonly hostUpdateDisabled;
+    private readonly notifyNonIm;
+    private readonly notifyMinIntervalMs;
+    private readonly notifySettleMs;
+    private readonly notifyBodyChars;
+    private readonly notifySubagent;
+    private readonly notifyDefaultDetailed;
+    private readonly notifyHistoryTurns;
     private store;
     private readonly running;
     private readonly proxyUrlCache;
@@ -125,6 +132,16 @@ export declare class ChannelManager {
         log: (line: string) => void;
         engineConfig: EngineConfig;
         hostUpdateDisabled?: boolean;
+        /** 关掉后不再为非 IM 会话接线通知器，`/notify` 也明确回不支持。 */
+        notifyNonIm?: boolean;
+        notifyMinIntervalMs?: number;
+        notifySettleMs?: number;
+        notifyBodyChars?: number;
+        notifySubagent?: boolean;
+        /** 账号级默认：所有会话都按详细渲染（`notifyVerbosity: detail`）。 */
+        notifyDefaultDetailed?: boolean;
+        /** 详细模式附带的最近轮数。 */
+        notifyHistoryTurns?: number;
     });
     list(): ChannelView[];
     private hydrateProxyUrl;
@@ -135,6 +152,23 @@ export declare class ChannelManager {
         label: string;
         sessions: SessionRecord[];
     }[];
+    /**
+     * 承担非 IM 会话推送的账号。
+     *
+     * 只有「运行中 + 渠道实现了通知投递 + 解析得出目标 + 没被 /notify off 关掉」
+     * 的账号参与；多账号时取第一个，避免同一条动态在几个机器人之间重复推送。
+     */
+    private notifyAccount;
+    private notifyTarget;
+    /**
+     * 推送目标的解析顺序：显式配置 → 机器人主人 → 白名单首个用户 → 最近登记的聊天。
+     *
+     * 显式配置用 `g:` 前缀区分群聊，和 QQ 渠道的 chatId 编码一致，重启后仍能路由。
+     */
+    private resolveNotifyChat;
+    private notifyStatus;
+    private setNotify;
+    private notifyEvents;
     connect(id: ChannelId, config?: Record<string, string>, settings?: Record<string, unknown>): Promise<{
         ok: boolean;
         error?: string;

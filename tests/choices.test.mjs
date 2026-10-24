@@ -1,6 +1,6 @@
 import test from 'node:test'
 import assert from 'node:assert/strict'
-import { ChoiceStore } from '../lib/engine/choices.js'
+import { ChoiceStore, choiceButtonText, CHOICE_BUTTON_TEXT_MAX } from '../lib/engine/choices.js'
 import { ChoiceSendError, choiceSendError } from '../lib/engine/choice-delivery.js'
 import { withReplyLocale } from '../lib/engine/command-locale.js'
 const msg = { chatId: 'chat', userId: 'owner', kind: 'dm', text: '/menu' }
@@ -71,6 +71,28 @@ test('卡片更新失败不重发、不阻断动作并保留诊断', async () =>
   assert.equal(sends, 1)
   assert.equal(logs.length, 1)
   assert.doesNotMatch(logs[0], /secret/)
+})
+
+test('按钮文本＝序号 + 按钮信息', () => {
+  assert.equal(choiceButtonText({ label: '选择会话', value: '/menu sessions' }, 0), '1 选择会话')
+  assert.equal(choiceButtonText({ label: '提交所选', value: '1,2' }, 2), '3 提交所选')
+  // max 是含序号在内的整颗按钮预算：这里连 4 个字的空间都留不出来，只能换指令。
+  assert.equal(choiceButtonText({ label: '选择会话啊啊啊', value: '/menu sessions' }, 0, 6), '1 /me…')
+  assert.equal(choiceButtonText({ label: '问卷调查第二题选项甲', value: '10' }, 0, 6), '1 问卷调…')
+})
+
+test('按钮信息压不下时改用指令，而不是截成半句话', () => {
+  const long = { label: '把当前工作区里所有测试文件重写一遍', value: '/simplify' }
+  assert.equal(choiceButtonText(long, 1), '2 /simplify')
+  // 原生选项没有指令可比，仍用自己的固定文本，只是截到预算内。
+  assert.equal(choiceButtonText({ label: '把当前工作区里所有测试文件重写一遍', value: '1' }, 1), '2 把当前工作区里所有测试文件重写…')
+  const squeezed = choiceButtonText({ label: 'x'.repeat(200), value: '1' }, 0, 9)
+  assert.equal([...squeezed].length, 9, '整颗按钮不超过预算')
+})
+
+test('显式指定按钮文本时不改写，index<0 时不出序号', () => {
+  assert.equal(choiceButtonText({ label: '查看状态', value: '/status', buttonText: '/status' }, 0), '1 /status')
+  assert.equal(choiceButtonText({ label: '查看状态', value: '/status' }, -1), '查看状态')
 })
 
 test('回复导航不抢占数字聊天，但按钮仍执行绑定动作', async () => {
@@ -151,19 +173,91 @@ test('导航卡片不重复按钮文字，文字降级不要求点击不存在�
   assert.doesNotMatch(text, /点击/)
 })
 
-for (const native of [true, false]) test(`正文已有部分选项时不重复，新增项保持原编号：native=${native}`, async () => {
+for (const native of [true, false]) test(`卡片用带序号的按钮承载选项，文字回退才列编号：native=${native}`, async () => {
   const store = new ChoiceStore()
-  let card
-  const channel = { id: 'bot', ...(native ? { sendChoices: async (_, text) => { card = text } } : {}) }
+  let card, labels
+  const channel = { id: 'bot', ...(native ? { sendChoices: async (_, text, buttons) => { card = text; labels = buttons.map(button => button.label) } } : {}) }
   const choices = [
     { label: '甲', value: 'first', textIncluded: true },
     { label: '乙', value: 'second', textIncluded: true },
     { label: '提交所选', value: 'submit' },
   ]
   const fallback = await store.show(channel, msg, '请选择\n1. 甲\n2. 乙', choices, 's')
-  const body = native ? card : fallback
-  assert.equal(body.split('1. 甲').length - 1, 1)
-  assert.equal(body.split('2. 乙').length - 1, 1)
-  assert.equal(body.split('3. 提交所选').length - 1, 1)
+  if (native) {
+    // 按钮自带「序号 + 信息」，正文不再重复一份编号列表。
+    assert.deepEqual(labels, ['1 甲', '2 乙', '3 提交所选'])
+    // 没有再拼一份选项列表：卡片就是原正文加一行收口提示。
+    assert.equal(card, '请选择\n1. 甲\n2. 乙\n\n点击选项或回复序号；15 分钟内有效，普通文字退出菜单。')
+  } else {
+    // 调用方已写入正文的甲、乙不加第二次；新增的提交项沿用原编号。
+    assert.equal(fallback.split('1. 甲').length - 1, 1)
+    assert.equal(fallback.split('2. 乙').length - 1, 1)
+    assert.equal(fallback.split('3. 提交所选').length - 1, 1)
+  }
   assert.equal(store.resolve('bot', { ...msg, text: '3' }, 's'), 'submit')
+})
+
+test('只能用命令回复的导航卡片不编号，避免抢占数字聊天', async () => {
+  const store = new ChoiceStore()
+  let labels
+  const channel = { id: 'bot', sendChoices: async (_, __, buttons) => { labels = buttons.map(button => button.label) } }
+  await store.show(channel, msg, '已执行', [{ label: '选择模型', value: '/menu models' }], 's', undefined, '发送对应命令即可操作', false)
+  assert.deepEqual(labels, ['选择模型'])
+})
+
+test('卡片指定列数时把列数传给渠道，容量也按该列数算', async () => {
+  const store = new ChoiceStore()
+  const seen = []
+  const channel = {
+    id: 'bot',
+    choiceLimits: { maxButtons: 25, maxTextLength: 1500, maxButtonsFor: (labels, columns) => (columns ?? 5) * 5 },
+    sendChoices: async (_, __, buttons, options) => { seen.push({ labels: buttons.map(button => button.label), columns: options?.columns }) },
+  }
+  await store.show(channel, msg, '选择会话', [
+    { label: '重构登录流程', value: '/session session-9f8e7d6c5b4a3210', buttonText: '9f8e7d6c', columns: 1 },
+    { label: '整理本周待办', value: '/session session-1122334455667788', buttonText: '11223344', columns: 1 },
+  ])
+  assert.equal(seen[0].columns, 1, '长 id 列表要求单列')
+  assert.deepEqual(seen[0].labels, ['1 9f8e7d6c', '2 11223344'])
+  await store.show(channel, msg, '助手操作菜单', Array.from({ length: 9 }, (_, index) => ({ label: `操作 ${index + 1}`, value: `/op ${index + 1}`, columns: 3 })))
+  assert.equal(seen[1].columns, 3)
+})
+
+test('同一张卡片取最保守的列数，缺省交给渠道自适应', async () => {
+  const store = new ChoiceStore()
+  const seen = []
+  const channel = { id: 'bot', sendChoices: async (_, __, ___, options) => { seen.push(options?.columns) } }
+  await store.show(channel, msg, '混合', [{ label: '长列表项', value: '/a', columns: 1 }, { label: '返回菜单', value: '/menu' }])
+  assert.equal(seen[0], 1)
+  await store.show(channel, msg, '导航', [{ label: '返回菜单', value: '/menu' }])
+  assert.equal(seen[1], undefined, '没有声明列数时不约束渠道')
+})
+
+test('单列卡片取渠道的加宽预算，长 id 少截一点；多列仍用窄预算', async () => {
+  const store = new ChoiceStore()
+  const seen = []
+  const channel = {
+    id: 'bot',
+    choiceLimits: { maxButtons: 25, maxTextLength: 1500, maxButtonText: 20, maxButtonTextFor: (columns) => (columns === 1 ? 32 : 20) },
+    sendChoices: async (_message, _text, buttons, options) => { seen.push({ buttons, options }) },
+  }
+  const path = 'C:/Users/someone/project-name'
+  await store.show(channel, msg, '选择工作区', [{ label: path, value: `/workspace ${path}`, buttonText: path, columns: 1 }])
+  assert.equal(seen[0].buttons[0].label, `1 ${path}`, '单列按钮占满整行，同样的路径多列会被截短，单列放得下')
+  await store.show(channel, msg, '助手操作菜单', [{ label: '新会话', value: '/new', buttonText: path, columns: 3 }])
+  assert.ok([...seen[1].buttons[0].label].length <= 20, '多列按钮仍按窄预算截断')
+  await store.show(channel, msg, '导航', [{ label: 'x', value: '/x', buttonText: path }])
+  assert.ok([...seen[2].buttons[0].label].length <= 20, '没声明列数时用默认预算')
+})
+
+test('卡片登记的会话可被查出来：通知路径的审批没有绑定也能结算', async () => {
+  const store = new ChoiceStore()
+  let token = ''
+  const channel = { id: 'bot', sendChoices: async (_m, _t, buttons) => { token = buttons[0].token } }
+  await store.show(channel, msg, '等待审批', [{ label: '批准一次', value: 'allow' }], 'session-remote')
+  assert.equal(store.sessionOf(token), 'session-remote')
+  assert.equal(store.sessionOf(token.split(':')[0]), 'session-remote')
+  assert.equal(store.sessionOf(''), undefined)
+  assert.equal(store.sessionOf(), undefined)
+  assert.equal(store.sessionOf('stale-token:0'), undefined)
 })

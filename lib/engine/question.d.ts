@@ -36,6 +36,7 @@ export declare function validUserQuestion(question: unknown): question is UserQu
 export declare function formatUserQuestion(question: UserQuestionItem, index: number, total: number, options?: {
     requiresMention?: boolean;
     selected?: ReadonlySet<number>;
+    withButtons?: boolean;
 }): string;
 export declare function answerUserQuestion(question: UserQuestionItem, input: string): UserQuestionAnswerItem;
 export declare class QuestionBroker {

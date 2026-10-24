@@ -157,7 +157,7 @@ test('频道组菜单只注入频道设置，不包含整组归档入口', () =>
 
 test('频道会话行前显示频道标，工作区可换成频道 logo', () => {
   assert.match(client, /ctx\.slots\.inject\("sidebar\.session\.row\.leading"/)
-  assert.match(client, /id: "im-connect-session-channel"/)
+  assert.match(client, /id: "im-connect-session-channel-fork"/)
   assert.match(client, /channelIdOfSession\(sessionId\)/)
   assert.match(client, /function channelIdOfSession\(sessionId\)/)
   assert.match(client, /function channelLogoUrl\(/)
@@ -186,7 +186,7 @@ test('官方树缺失或崩溃时只显示不可用提示', () => {
 })
 
 test('注册表已有频道页签时不再渲染硬编码的重复页签', () => {
-  assert.match(client, /const hasChannelTab = extraTabs\.some\(\(item\) => item\.id === "channels"\)/)
+  assert.match(client, /const hasChannelTab = extraTabs\.some\(\(item\) => item\.id === "channels-fork"\)/)
   assert.match(client, /!hasChannelTab && h\("button", \{[^\n]+onClick: \(\) => setTab\("channels"\)[^\n]+t\("rail\.channels"\)\)/)
   assert.doesNotMatch(client, /!hasChannelTab &&\s{2,}h\("button"/)
 })
@@ -229,8 +229,9 @@ test('别人已经包裹时只插入频道页签，自己包裹时提供插入�
 })
 
 test('客户端模块按完整包名注册，避免 client-modules 加载失败', () => {
-  assert.match(bundled, /id:\s*"@michengai\/dsh-im-connect"/)
-  assert.doesNotMatch(bundled, /id:\s*"dsh-im-connect"/)
+  // fork：加载器 id 是改写过后的包名，不能再出现上游那个完整包名（也不是裸短名）。
+  assert.match(bundled, /id:\s*"dsh-im-connect-fork"/)
+  assert.doesNotMatch(bundled, /id:\s*"@michengai\/dsh-im-connect"/)
 })
 
 test('客户端产物彻底移除 antd，不再打包或 require antd', () => {

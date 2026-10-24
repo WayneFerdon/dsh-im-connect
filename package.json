@@ -1,6 +1,6 @@
 {
-  "name": "@michengai/dsh-im-connect",
-  "version": "1.0.17",
+  "name": "dsh-im-connect-fork",
+  "version": "1.10.1",
   "description": "DSH IM Connect — 将主流即时通讯平台接入本机 DeepSeek Harness · Connect major messaging platforms to local DeepSeek Harness agents",
   "type": "module",
   "packageManager": "pnpm@11.22.0",
@@ -25,18 +25,20 @@
     "assets",
     "README.md",
     "README.zh-CN.md",
+    "FORK.md",
+    "COVERAGE.md",
     "SECURITY.md",
     "CHANGELOG.md",
     "CHANGELOG.zh-CN.md"
   ],
   "repository": {
     "type": "git",
-    "url": "git+https://github.com/MichengAI/dsh-im-connect.git"
+    "url": "git+https://github.com/WayneFerdon/dsh-im-connect.git"
   },
   "bugs": {
-    "url": "https://github.com/MichengAI/dsh-im-connect/issues"
+    "url": "https://github.com/WayneFerdon/dsh-im-connect/issues"
   },
-  "homepage": "https://github.com/MichengAI/dsh-im-connect#readme",
+  "homepage": "https://github.com/WayneFerdon/dsh-im-connect#readme",
   "scripts": {
     "build": "tsc -p tsconfig.json && node scripts/copy-client.mjs",
     "test": "npm run build && node --test tests/*.test.mjs",

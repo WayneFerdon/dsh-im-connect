@@ -1,6 +1,7 @@
 import { readFileSync, writeFileSync } from 'node:fs'
 import { spawnSync } from 'node:child_process'
 import ts from 'typescript'
+import { IDENTITY, renameClientBundle } from './fork-identity.mjs'
 
 const ANTD_REQUIRE = /require\s*\(\s*['"]antd(?:\/[^'"]*)?['"]\s*\)/
 const BROWSER_GLOBALS = new Set([
@@ -122,14 +123,23 @@ if (start < 0 || end < 0) throw new Error("client.js ModuleLoader factory not fo
 const clientBody = client.slice(start, end + "    return module.exports;".length);
 assertClientSymbols(["function factory(require) {", apiBase, helper, clientBody, "}"].join("\n"));
 
-writeFileSync("lib/client.js", [
-  'window.__ModuleLoader__.load({ id: "@michengai/dsh-im-connect", factory: (require) => {',
+// 包名与 fork 身份必须一致，否则加载器按 package.json 找不到这个 id。
+const manifestName = JSON.parse(readFileSync("package.json", "utf8")).name;
+if (manifestName !== IDENTITY.packageName) {
+  throw new Error(`package.json 的 name（${manifestName}）与 scripts/fork-identity.mjs 的 packageName（${IDENTITY.packageName}）不一致`);
+}
+
+// 客户端是上游产物：在写入前统一改写成 fork 身份（加载器 id、API 前缀、插槽 id 等）。
+const bundle = renameClientBundle([
+  `window.__ModuleLoader__.load({ id: "${IDENTITY.packageName}", factory: (require) => {`,
   apiBase,
   helper,
   clientBody,
   "} });",
   "",
-].join("\n"));
+].join("\n"), { onWarning: (message) => console.warn(`[identity] ${message}`) });
+
+writeFileSync("lib/client.js", bundle);
 
 const check = spawnSync(process.execPath, ["--check", "lib/client.js"], { encoding: "utf8" });
 if (check.status !== 0) {

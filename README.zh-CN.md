@@ -13,12 +13,19 @@
   [![许可证：Apache-2.0](https://img.shields.io/badge/许可证-Apache--2.0-blue.svg)](LICENSE)
   [![npm package](https://img.shields.io/npm/v/%40michengai%2Fdsh-im-connect.svg?label=npm%20package)](https://www.npmjs.com/package/@michengai/dsh-im-connect)
   [![npm 下载量](https://img.shields.io/npm/dt/%40michengai%2Fdsh-im-connect.svg?label=npm%20%E4%B8%8B%E8%BD%BD%E9%87%8F)](https://www.npmjs.com/package/@michengai/dsh-im-connect)
-  [![DSH Web Plugin](https://img.shields.io/badge/DSH%20Web-Plugin-0f766e.svg)](https://github.com/MichengAI/dsh-im-connect)
+  [![DSH Web Plugin](https://img.shields.io/badge/DSH%20Web-Plugin-0f766e.svg)](https://github.com/WayneFerdon/dsh-im-connect)
   [![Node.js 22 or later](https://img.shields.io/badge/Node.js-22%20or%20later-339933.svg?logo=node.js&logoColor=white)](https://nodejs.org/)
   [![Channels](https://img.shields.io/badge/channels-9-238636.svg)](#-支持的渠道)
 </div>
 
 > DSH IM Connect 是社区维护的 DeepSeek Harness（DSH）插件，并非 DeepSeek AI 官方产品。
+>
+> 本仓库是 [`WayneFerdon/dsh-im-connect`](https://github.com/WayneFerdon/dsh-im-connect) fork。
+> fork 的行为差异、配置与安装说明见 [FORK.md](FORK.md)。
+> 上方 npm 徽章指向上游包；本 fork 未发布到 npm。
+
+> **本仓库是 fork（v1.1.0）**：在 QQ 上补齐主动推送，非 IM 会话的动态主动推送、不可用时回退被动回复；
+> IM 会话仍沿用原被动推送。改动、配置与边界见 [FORK.md](FORK.md)。
 
 ## 功能概览
 
@@ -363,7 +370,7 @@ DSH 后端保持本机监听；远程访问使用受控 HTTPS 反向代理，并
 $OutputEncoding = [System.Text.Encoding]::UTF8
 # 替换为本机已存在的项目目录。
 Set-Location "$HOME\Projects"
-git clone https://github.com/MichengAI/dsh-im-connect.git
+git clone https://github.com/WayneFerdon/dsh-im-connect.git
 Set-Location .\dsh-im-connect
 npm install
 npm test

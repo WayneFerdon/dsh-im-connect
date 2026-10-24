@@ -2,6 +2,7 @@ import assert from 'node:assert/strict'
 import test from 'node:test'
 import { Config, apply } from '../lib/index.js'
 import { ChannelManager } from '../lib/manager.js'
+import { EFFECT_PREFIX } from '../lib/identity.js'
 import { mkdtempSync, rmSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
@@ -29,7 +30,7 @@ test('插件配置经 apply 和管理器传到引擎，并持久化话题开关'
     effect: (operation, name) => { effects.set(name, operation) },
   }
   apply(ctx, Config({ stateDir: directory, topicNaming: 'off' }))
-  const cleanup = effects.get('im-connect.serve')()
+  const cleanup = effects.get(`${EFFECT_PREFIX}.serve`)()
   try {
     assert.equal(manager.engine.config.topicNaming, 'off')
     manager.engine.topicTitles.freeze('telegram:100:20')

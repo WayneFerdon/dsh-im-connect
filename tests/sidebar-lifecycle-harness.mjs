@@ -65,7 +65,7 @@ export function createHarness(body, kind) {
     async settle() { for (let i = 0; i < 8; i++) await Promise.resolve() },
     tick() { const callbacks = [...timers.values()]; for (const f of callbacks) f(); return callbacks.length },
     assertAttached(entry) {
-      const id = kind === 'automation' ? 'schedule' : 'channels'
+      const id = kind === 'automation' ? 'schedule' : 'channels-fork'
       assert.ok(entry.component[ownFlag] || find(entry)?.getTabs().some(t => t.id === id), `${id} 未接入当前显示项`)
     },
   }

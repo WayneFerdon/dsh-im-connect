@@ -127,6 +127,26 @@ test('英文静音序号错误指向 unbind 列表', async () => {
   await assert.rejects(f.run('/mute 99'), /no action was taken.*\/unbind/)
 })
 
+test('短菜单按渠道真实容量一页放完，不再被 6 个的限制切页', async () => {
+  const shown = []
+  // QQ 这类的容量按最宽按钮文本算：这些标签很短，可以一次放 20+ 个。
+  const f = fixture({ channel: { choiceLimits: { maxButtons: 25, maxTextLength: 1500, maxButtonText: 20, maxButtonsFor: () => 25 } }, showChoices: async (_, __, text, choices) => { shown.push({ text, choices }); return '' } })
+  await f.run('/menu')
+  assert.equal(shown.length, 1)
+  assert.match(shown[0].text, /1\/1/)
+  assert.deepEqual(shown[0].choices.map(choice => choice.value), ['/new', '/menu sessions', '/menu workspaces', '/menu models', '/stop', '/export', '/status', '/menu presets', '/help'])
+})
+
+test('扩展命令的按钮直接写指令，正文不再重复同一批提示', async () => {
+  const shown = []
+  const f = fixture({ channel: { sendChoices() {} }, showChoices: async (_, __, ___, choices) => { shown.push(choices); return '' } })
+  const plan = await f.run('/plan')
+  assert.ok(!/plan off/.test(plan), '已有指令按钮时正文不再重复列出')
+  assert.deepEqual(shown[0].map(choice => choice.buttonText), ['/plan off', '/status', '/menu'])
+  await f.run('/goal')
+  assert.deepEqual(shown.at(-1).map(choice => choice.buttonText).slice(0, 2), ['/goal', '/menu'])
+})
+
 test('企业微信主菜单按容量分页，每页可继续或返回且不漏操作', async () => {
   const shown = []
   const f = fixture({ channel: { choiceLimits: { maxButtons: 6, maxTextLength: 500 } }, showChoices: async (_, __, text, choices) => { shown.push({ text, choices }); return '' } })
@@ -896,4 +916,116 @@ for (const native of [false, true]) test(`所有渠道帮助只返回正文、�
   assert.equal(new Set(commands).size, commands.length, `帮助里的命令不能重复：${commands.join(' ')}`)
   assert.match(text, /\n\n扩展命令：\n/)
   assert.doesNotMatch(text, /帮助导航|接下来可以|返回菜单 —/)
+})
+
+test('主菜单排 3 列；会话、工作区、模型的长 id 列表单列且按钮只放短 id', async () => {
+  const shown = []
+  const f = fixture({
+    channel: { choiceLimits: { maxButtons: 25, maxTextLength: 1500, maxButtonText: 20, maxButtonsFor: (labels, columns) => (columns ?? 5) * 5 } },
+    showChoices: async (_, __, text, choices) => { shown.push({ text, choices }); return '' },
+  })
+  await f.run('/menu')
+  assert.equal(shown[0].choices.length, 9, '有会话时主菜单 9 个操作')
+  assert.ok(shown[0].choices.every(choice => choice.columns === 3), '主菜单固定 3 列，不挤成 5 列')
+  assert.equal(shown[0].choices.find(choice => choice.value === '/menu workspaces').label, '切工作区')
+
+  f.rows.length = 0
+  f.rows.push({ sessionId: 'session-9f8e7d6c5b4a3210', cwd: 'D:/one', running: false, projections: { values: { title: '重构登录流程' } } }, { sessionId: 'session-1122334455667788', cwd: 'D:/two', running: false })
+  await f.run('/menu sessions')
+  const sessions = shown[1].choices.filter(choice => choice.value.startsWith('/session'))
+  assert.deepEqual(sessions.map(choice => choice.buttonText), ['9f8e7d6c 重构登录流程', '11223344'], '会话按钮是「短hash 名称」，无标题时只留 hash')
+  assert.ok(sessions.every(choice => choice.columns === 1), '会话 id 一行一个')
+  assert.ok(sessions.every(choice => !/session|\//.test(choice.buttonText)), '按钮不再重复 /session session- 前缀')
+
+  f.services.workspaceController.follow = async function* () {
+    yield { type: 'baseline', value: { items: [{ workspaceId: 'w1', path: 'C:/Users/someone/Documents/deep/project-name', sessionIds: ['session-9f8e7d6c5b4a3210'] }], archivedSessionIds: [] } }
+  }
+  await f.run('/menu workspaces')
+  const workspaces = shown[2].choices.filter(choice => choice.value.startsWith('/workspace'))
+  assert.equal(workspaces.length, 1)
+  const path = workspaces[0].buttonText
+  assert.ok(!path.includes('/workspace'), '按钮不写 /workspace 前缀')
+  assert.ok(path.startsWith('C:/Users') && path.endsWith('name') && path.includes('…'), '长路径省略中间，保留开头和结尾')
+  assert.ok([...`1 ${path}`].length <= 20)
+  assert.equal(workspaces[0].columns, 1)
+
+  await f.run('/menu models')
+  const models = shown[3].choices.filter(choice => choice.value.startsWith('/model'))
+  assert.deepEqual(models.map(choice => choice.buttonText), ['p/m 模型'])
+  assert.ok(models.every(choice => choice.columns === 1 && !choice.buttonText.includes('/model')))
+})
+
+test('单列列表按 5 行容量分页，每页连导航按钮也不越界', async () => {
+  const shown = []
+  const f = fixture({
+    channel: { choiceLimits: { maxButtons: 25, maxTextLength: 1500, maxButtonText: 20, maxButtonsFor: (_labels, columns) => columns === 1 ? 5 : 25 } },
+    showChoices: async (_, __, text, choices) => { shown.push({ text, choices }); return '' },
+  })
+  f.rows.length = 0
+  for (let index = 0; index < 7; index += 1) f.rows.push({ sessionId: `session-${String(index).repeat(8)}`, cwd: 'D:/one', running: false })
+  await f.run('/menu sessions')
+  assert.match(shown[0].text, /1\/3/, '单列每页放 3 个会话，7 个分 3 页')
+  assert.ok(shown[0].choices.length <= 5)
+  await f.run('/menu sessions 2')
+  assert.equal(shown[1].choices.length, 5, '中间页：2 个会话 + 上一页 + 下一页 + 返回菜单')
+  assert.deepEqual(shown[1].choices.slice(2).map(choice => choice.label), ['上一页', '下一页', '返回菜单'])
+})
+
+test('单列按钮拿到更宽的预算：长路径少省略，预设与推理也排单列', async () => {
+  const shown = []
+  const f = fixture({
+    channel: { choiceLimits: { maxButtons: 25, maxTextLength: 1500, maxButtonText: 20, maxButtonTextFor: (columns) => (columns === 1 ? 40 : 20), maxButtonsFor: (_labels, columns) => (columns ?? 5) * 5 } },
+    showChoices: async (_, __, text, choices) => { shown.push({ text, choices }); return '' },
+  })
+  f.services.workspaceController.follow = async function* () {
+    yield { type: 'baseline', value: { items: [{ workspaceId: 'w1', path: 'C:/Users/someone/Documents/deep/project-name', sessionIds: [] }], archivedSessionIds: [] } }
+  }
+  await f.run('/menu workspaces')
+  const path = shown[0].choices.find(choice => choice.value.startsWith('/workspace')).buttonText
+  assert.ok([...path].length > 20, `单列预算放宽后按钮不再只有十几个字符：${path}`)
+  assert.match(path, /^C:.Users.*….project-name$/, '省略号后面保住完整的项目目录名')
+  assert.ok([...`1 ${path}`].length <= 40)
+
+  await f.run('/menu reasoning')
+  const efforts = shown[1].choices.filter(choice => choice.value.startsWith('/reasoning'))
+  assert.ok(efforts.length >= 2 && efforts.every(choice => choice.columns === 1), '推理档位一行一个')
+
+  f.services.agentPresets = { async remoteExportList() { return { presets: [{ id: 'p1', name: '很长很长的预设名称用来验证单列', isDefault: true }] } } }
+  await f.run('/menu presets')
+  const presets = shown[2].choices.filter(choice => choice.value.startsWith('/preset'))
+  assert.ok(presets.length >= 2 && presets.every(choice => choice.columns === 1), '预设一行一个')
+})
+
+test('工作区按钮写「名称 路径」，模型按钮写「provider/model 名称」', async () => {
+  const shown = []
+  const f = fixture({
+    channel: { choiceLimits: { maxButtons: 25, maxTextLength: 1500, maxButtonText: 20, maxButtonTextFor: (columns) => (columns === 1 ? 40 : 20), maxButtonsFor: (_labels, columns) => (columns ?? 5) * 5 } },
+    showChoices: async (_, __, text, choices) => { shown.push({ text, choices }); return '' },
+  })
+  f.services.workspaceController.follow = async function* () {
+    yield { type: 'baseline', value: { items: [
+      { workspaceId: 'w1', title: 'ds-im-connect-fork', path: 'C:/Users/WayneFerdon/WorkBuddy/ds-im-connect-fork/source', sessionIds: [] },
+      { workspaceId: 'w2', path: 'D:/repos/deep/project-name', sessionIds: [] },
+    ], archivedSessionIds: [] } }
+  }
+  await f.run('/menu workspaces')
+  const workspaces = shown[0].choices.filter(choice => choice.value.startsWith('/workspace'))
+  assert.equal(workspaces.length, 2)
+  assert.ok(workspaces[0].buttonText.startsWith('ds-im-connect'), '按钮先写项目名称')
+  assert.ok(workspaces[0].buttonText.endsWith('/source'), '再写路径，且省略号后面留着最后一级目录')
+  assert.ok(workspaces[0].buttonText.includes('…'))
+  assert.ok(!workspaces[1].buttonText.includes('/workspace'), '没有名称时只放路径，不带命令前缀')
+  assert.ok(workspaces.every(choice => [...`1 ${choice.buttonText}`].length <= 40))
+
+  await f.run('/menu models')
+  const models = shown[1].choices.filter(choice => choice.value.startsWith('/model'))
+  assert.deepEqual(models.map(choice => choice.buttonText), ['p/m 模型'], '放得下就带上中文名')
+  const longId = 'very-long-model-identifier-name-extra-suffix'
+  f.services.sessionController.modelCatalog = async () => ({ default: { provider: 'g', model: longId }, groups: [{ id: 'g', models: [{ id: longId, name: '一个特别长的模型显示名称' }] }] })
+  await f.run('/menu models')
+  const long = shown[2].choices.find(choice => choice.value.startsWith('/model')).buttonText
+  assert.ok(long.startsWith('g/very-long-model'), '开头是 provider/model')
+  assert.ok(long.endsWith('extra-suffix'), '结尾是具体型号')
+  assert.ok(long.includes('…'), '中间用省略号')
+  assert.ok([...`1 ${long}`].length <= 40)
 })

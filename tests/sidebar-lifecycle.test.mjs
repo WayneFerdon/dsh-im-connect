@@ -56,7 +56,7 @@ test('foreign host 换壳暂无注册表时立即撤出旧页签，通知后恢�
   entry.__dshNativeTabs = oldRegistry
   const stop = h.start()
   try {
-    assert.deepEqual(oldRegistry.getTabs().map(tab => tab.id), ['schedule', 'channels'])
+    assert.deepEqual(oldRegistry.getTabs().map(tab => tab.id), ['schedule', 'channels-fork'])
     const pendingHost = function PendingHost() {}
     pendingHost.__dshNativeTabHost = true
     entry.component = pendingHost
@@ -69,8 +69,8 @@ test('foreign host 换壳暂无注册表时立即撤出旧页签，通知后恢�
     pendingHost.__dshNativeTabs = nextRegistry
     h.window.dispatchEvent(new Event('dsh-native-sidebar-change'))
     await h.settle()
-    assert.deepEqual(nextRegistry.getTabs().map(tab => tab.id), ['schedule', 'channels'])
-    const replacement = { id: 'channels', label: '其他实例' }
+    assert.deepEqual(nextRegistry.getTabs().map(tab => tab.id), ['schedule', 'channels-fork'])
+    const replacement = { id: 'channels-fork', label: '其他实例' }
     nextRegistry.insert(replacement)
     stop()
     await h.settle()
@@ -106,8 +106,8 @@ test('真实注册表旧清理函数不能删除同名新页签或发送无效�
   const registry = nativeTabs.createNativeTabRegistry(null)
   let changes = 0
   registry.subscribe(() => changes++)
-  const removeOld = registry.insert({ id: 'channels', label: '旧页签' })
-  const replacement = { id: 'channels', label: '新页签' }
+  const removeOld = registry.insert({ id: 'channels-fork', label: '旧页签' })
+  const replacement = { id: 'channels-fork', label: '新页签' }
   const removeNew = registry.insert(replacement)
   const before = changes
   removeOld()

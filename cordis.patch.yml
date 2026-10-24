@@ -1,4 +1,4 @@
-# 把 IM 助理插入 profile。
+# 把 IM 助理（fork）插入 profile。id 与包名都带 -fork 后缀，可与上游 im-connect 并存。
 - insert:
-    - id: im-connect
-      name: '@michengai/dsh-im-connect'
+    - id: im-connect-fork
+      name: 'dsh-im-connect-fork'

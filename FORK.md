@@ -1,0 +1,358 @@
+# Fork 说明：QQ 主动推送 + 被动推送
+
+本仓库是 [`MichengAI/dsh-im-connect`](https://github.com/MichengAI/dsh-im-connect) 的 fork（基线 v1.0.17），
+fork 地址：[`WayneFerdon/dsh-im-connect`](https://github.com/WayneFerdon/dsh-im-connect)。
+fork 只做一件事：**让 QQ 渠道像 `dsh-plugin-tlnotify` 那样同时具备主动推送与被动推送，并把两者按会话来源分工。**
+
+上游的行为是「IM 里说什么，就在那个聊天里回什么」。这在 QQ 上意味着所有输出都挂在最近一条
+入站消息的 `msg_id` 上（被动回复）。于是从网页 / 桌面端发起的会话完全没有出口：它们没有 IM 绑定，
+网关在 `bindingForSession()` 拿不到绑定就直接返回，动态消失了。
+
+本 fork 补上这个出口，同时不改 IM 会话已有的投递语义。
+
+## 0. 身份：为什么带 `-fork` 后缀
+
+本包要能和**上游 `@michengai/dsh-im-connect` 同时装进同一个 profile**。只要下面任何一处重名，
+两者就会互相踩，所以统一加 `-fork`：
+
+| 位置 | 上游 | 本 fork |
+| --- | --- | --- |
+| 包名（加载器身份） | `@michengai/dsh-im-connect` | `dsh-im-connect-fork` |
+| 插件 `name` 导出 | `dsh-im-connect` | `dsh-im-connect-fork` |
+| cordis 补丁 id | `im-connect` | `im-connect-fork` |
+| 状态目录 | `$DSH_HOME/dsh-im-connect` | `$DSH_HOME/dsh-im-connect-fork` |
+| HTTP 前缀 | `/api/dsh-im-connect` | `/api/dsh-im-connect-fork` |
+| 客户端加载器 id | `@michengai/dsh-im-connect` | `dsh-im-connect-fork` |
+| 语言命名空间 | `im-connect` | `im-connect-fork` |
+| 设置页插槽 id | `im-assistant` | `im-assistant-fork` |
+| 侧栏频道 / 页签 id | `im-connect-channels` / `channels` | 同加 `-fork` |
+| 设置页标题 | IM助理 | IM助理·Fork |
+| 设置页仓库 / issues 链接 | `MichengAI/dsh-im-connect` | `WayneFerdon/dsh-im-connect` |
+
+**改哪里**：服务端只改 `src/identity.ts`；客户端（上游产物 `client.js`，无源码）由
+`scripts/fork-identity.mjs` 在 `npm run build` 时改写。两份常量由 `tests/identity.test.mjs`
+强制一致。**上游升级时**直接替换根目录 `client.js` 再构建；若上游改了锚点，构建会带着缺失清单
+失败，而不是悄悄产出仍叫上游名字的包。
+
+两处刻意保留上游原样：`client.js` 源文件本身不改（方便下次覆盖），`x-dsh-im-connect-client`
+请求头也不改（只在本插件自己的客户端与服务端之间约定，不跨插件）。
+
+> ⚠️ 并存不等于可以共用同一个 QQ 机器人：同一个 AppID 只能维持一条网关连接。
+> 两个插件要各用各的机器人凭据，或在其中一个里关掉接收。
+
+## 1. 行为分工
+
+| 会话来源 | 投递方式 | 说明 |
+| --- | --- | --- |
+| IM 发起（QQ 私聊/群聊里发消息） | 沿用原有被动回复 | `send()` 仍然携带最近一条入站消息的 `msg_id`，流式收口、交付记录、`/delivery` 补发全部不变 |
+| 已 `/bind` 到聊天的网页会话 | 同上 | 有绑定就当 IM 会话处理，不重复推送 |
+| 非 IM 发起（网页、桌面端） | **主动推送优先** | 不带 `msg_id` 直接发；回合收口、失败、停止、等待审批/回答各推一条 |
+| 非 IM 会话，主动推送被拒 | **回退被动回复** | 借用该聊天最近一条入站消息的 `msg_id`（4.5 分钟内、且这条消息的被动回复没用满 4 次） |
+| 两条通路都不可用 | 放弃并记日志 | `/notify` 可看到最近失败原因；不重试，不猜「可能已送达」 |
+| **权限/提权审批的提示** | **原生提示照常出现** | 与 tlnotify 一致：先 `next()` 把宿主自己的审批弹窗放出来，IM 只是并行通路；谁先给出结论用谁，IM 先答时把原生弹窗撤掉 |
+| **IM 内的菜单 / 审批 / 提问** | **原生按钮（QQ 内联键盘）** | `/menu`、会话/模型选择、审批、提问都带按钮；点击走 `INTERACTION_CREATE` 回调，旧版客户端回退为回复序号或文字 |
+
+流程示意：
+
+```
+网页会话 turn/end
+      │
+      ├─ 有 IM 绑定 ──────────────► 原被动回复（chat 内 msg_id）
+      │
+      └─ 无绑定 ─► sendNotification()
+                     ├─ ① 主动推送（无 msg_id）
+                     │     └─ 平台拒绝「主动消息」 ─► ② 被动回复（借 msg_id）
+                     └─ 都不行 ─► NotificationUnavailable（只记日志）
+```
+
+## 2. 为什么不用「一律主动推送」
+
+QQ 的主动消息需要机器人拿到权限，且用户在客户端里允许「主动发送」，额度也有限；群聊更严。
+反过来，被动回复只在用户刚说过话的 5 分钟内有效、同一条消息最多回 5 次。两条通路各有硬约束，
+所以这里的策略是**按来源选择默认通路，另一条只做兜底**，而不是二选一。
+
+`isQqProactiveRejection()` 只认官方错误码（11244 / 22009）和明确的措辞。普通 403、超时、断网都不算
+「没有主动消息权限」——把它们当拒绝，只会让通知白降级到一条大概率也已过期的 `msg_id` 上。
+
+## 3. 推送什么
+
+非 IM 会话按「一个回合一条消息」收敛，不做逐 token 流式推送。事件种类与 tlnotify 的九类对齐
+（逐条对照见 [COVERAGE.md](COVERAGE.md)）：
+
+| 事件（宿主 `turn/end` 原因） | 正文 |
+| --- | --- |
+| `completed` | `[完成] 项目 · 标题` + 最后一段可读输出 + `会话 xxx · 用时 1 分 2 秒 · 工具 3 次` |
+| `error` | `[失败] 项目 · 标题` + `原因：…` |
+| `blocked` | `[已阻塞] …` + 原因 |
+| `max-tokens` | `[达到上限] …`，可单独关掉 |
+| `interrupted` | `[异常中断] …` |
+| `aborted`（仅 `reason.reason.kind === 'user'`） | `[已停止] …` |
+| `forked` / 未知原因 | 不推送：分支不是一次「结束」，推出去会让用户以为任务做完了 |
+| 等待审批 | `[等待审批] …` + 工具 / 原因 |
+| 等待回答 | `[等待回答] …` + 问题 |
+| 等待计划确认 | `[等待计划确认] …` + 问题 |
+
+几条刻意的取舍：
+
+- **等待审批可以点按钮，不必回文字也不用开网页（v1.10）**。以前非 IM 会话的审批（提权、工具调用）
+  只推一条 `[等待审批] …` 然后 `next()` 把决定整个交回网页——人在 QQ 前只能干等。现在与 tlnotify 的
+  `InteractionBridge` 同一手法：通知上挂「批准一次 / 拒绝」两颗按钮，点了就在 IM 里结算宿主的
+  `approval/request`（`holdRemoteSignal` 撤掉原生提示），网页那边先答也一样算数，谁先答用谁。
+  只在**私聊**目标上挂：群聊拿不到点击者身份，挂上等于人人可批，那种情况退回原来的纯文字提醒。
+  详情再长也不会把按钮挤没——正文先分片发完，最后一屏做成卡片（以前整卡超长就直接没有按钮）。
+
+- **点按钮的归属与回音（v1.10.1）**。两处叠加会让「点了没反应」，都已修掉：
+  - **归属**：点击卡片时拿「当前聊天绑定的会话」去校验，而通知路径的卡片来自**别的**会话
+    （比如私聊自己绑着一个会话，审批却来自网页会话）→ 直接判成「选项已失效」而作废。
+    现在优先用卡片登记的会话，绑定会话只在没有卡片时才作数。
+  - **回音**：QQ 渠道收到 `INTERACTION_CREATE` 后先 `PUT /interactions/{id}` 回执，而官方规定
+    「同一 interaction_id 只能回应一次」——回执把 `event_id` 消耗光，之后每次回复都被平台以
+    `40034025 请求参数event_id无效` 拒掉，连错误提示都发不出来。现在回执延后 2.5 秒：引擎
+    在这期间回了话就借 `event_id` 发送（这本身就是官方认可的「对事件的回复」），发送成功不再
+    PUT；一直没话说才由定时器兜底回执，客户端不会一直转圈。`msg_id` / `event_id` 任一被判失效
+    时逐级换通路（msg_id → event_id → 主动推送），不再整条静默丢失。
+
+- **被丢掉的回合结束要留痕（v1.8.1）**。`forked` / 未知原因 / 非用户 `aborted` / 缺 `turn/start` /
+  IM 绑定 / `notifyEvents` 未开启，以前全部静默返回，于是「运行失败怎么没通知」无从定位。
+  现在这几条各写一行 `[notify] 忽略 …` 到 `gateway.log`（IM 绑定与开关只在「出事了」时写），
+  与 tlnotify 给等待类留 info 日志是同一个道理。`error` 本身**照常推送**，见上表。
+
+- **IM 会话的回合失败也要出声（v1.9.0）**。这一轮不是从 IM 发起时（没有进度卡片接管），
+  助手又没输出正文，`error` / `blocked` / `interrupted` / `max-tokens` 四种收口会给绑定的聊天
+  补一条 `[失败] 助手没有生成回复。` + `原因：…`（`max-tokens` 提示回「继续」）。
+  之前只有 `error` 会说一句「请查看本机日志」，其余三种完全静默；而通知通路又因为会话已绑定
+  而跳过，于是「运行失败」看起来像没被监听到。`completed` 仍然安静（工具回合不刷屏），
+  `aborted` 也不补——那多半就是 QQ 里的 `/stop`，命令本身已经回过话。
+
+- **审批不再吞掉原生提示**。上游注册成 `prepend` 且不调 `next()`，结果网页上的审批弹窗整个消失，
+  只能去 IM 点。本 fork 改成 tlnotify 的做法：`next()` 先把原生提示放出来，IM 并行发一份；
+  网页先答就收掉 IM 卡片并回一句「该审批已在网页处理」，IM 先答则 abort 掉原生提示的 signal。
+  IM 侧 5 分钟没回只是不再接受这边的回答，不再把审批判成取消。
+- **非 IM 会话仍然只提醒**。没有对话上下文，接管只会让网页审批莫名卡住；所以只推一条通知，
+  决定仍在网页上做。
+- **提问仍然由 IM 接管**（未改动）。问题是一次交互对话，网页与 IM 同时收答案容易出现两套状态；
+  真要在网页答，可以在那里重新发起。
+- **完成等一拍，失败立刻发**。回合结束后压 1.2 秒再发；这期间会话开了新轮就作废（连发几条消息
+  时中间轮不该各弹一下）。失败 / 阻塞 / 中断 / 停止**不参与**这个静默期——它们需要人看，不能被
+  下一轮吃掉。tlnotify 对所有结束类都走门控；这里对「出事了」的几类放宽。
+- **去重与限流**。同一 `会话:回合:结论` 只推一次（事件重放不会重复）；单会话 5 秒冷却、全局 60 秒
+  12 条，批量跑任务不会把手机刷成瀑布。
+- **子 Agent 默认不推**。一次任务里可能有十几个子 Agent，用户关心的是主会话；`notifySubagent: true` 可打开。
+- **尊重 `/unbind` 与 `/mute`**。解除绑定过的会话保留历史，但不再推送。
+- **单片发送**。通知先截到 2000 码点以内，保证「整条重发」不会出现前半段已发出、后半段重来的重复。
+
+## 3.1 详细模式
+
+默认是**精简**：标题 + 结果摘要 + 一行元信息。需要看上下文时，按会话升级到**详细**——
+与 tlnotify 的 `detail` / `undetail` 同一语义。通知卡片本身不带键盘（见 3.2），所以入口是命令：
+
+```
+/detail                 查看当前默认与已升级的会话
+/detail on <短id|完整id>  升级指定会话（不带 id 时用当前聊天绑定的会话）
+/detail <短id>           同上，省略 on
+/detail off [短id]       恢复精简
+/brief [短id]            等同于 /detail off
+```
+
+详细正文会多出四段（精简模式只多一行「看细节 /detail 短id」入口）：
+
+| 段落 | 内容 |
+| --- | --- |
+| `你刚才问：…` | 这一轮用户自己说的话（插件注入、IM 转发的系统消息不算） |
+| `最近 N 轮：` | 之前每轮的提问与工具名，如 `· 修登录超时 [bash、read]` |
+| `工具：bash×3、read×1` | 这一轮的工具构成，最多列 6 种 |
+| `失败的工具：` | 失败项与错误摘要，最多 5 条 |
+
+几条取舍：
+
+- **名单落盘**。写 `<状态目录>/notify-detail.json`，重启后仍生效；上限 100 个会话，超出先丢最早升级的。
+- **历史只在内存**。每个会话保留最近 `notifyHistoryTurns` 轮（默认 3），进程重启后第一轮通知没有「最近 N 轮」。
+- **账号级默认**。`notifyVerbosity: detail` 让所有会话都按详细渲染；此时单会话 `/detail off` 不会生效
+  （该说「账号默认已按详细渲染」，而不是假装关掉了）。默认仍是 `brief`。
+- **详细模式放宽摘要上限**。精简按 `notifyBodyChars`（默认 600）截；详细至少放宽到 1200 字，
+  因为用户主动要了细节。单条仍受渠道 2000 码点上限约束。
+
+## 3.2 IM 内的按钮（QQ 内联键盘）
+
+上游的 QQ 适配器只实现了 `send()`，没实现 `ChannelAdapter.sendChoices`，也没有订阅
+`INTERACTION_CREATE`。于是 `ChoiceStore` 每次都判定「native-unavailable」，把菜单、审批、
+提问全部降级成「回复 1 / 2 / 输入命令」。tlnotify 之所以正常，是它自带一套 QQ 发送器
+（`keyboard` + 互动回调），不依赖 im-connect 的渠道层。
+
+本 fork 补上了这条链路：
+
+- **发送**：`sendChoices()` 在消息体里带 `keyboard.content.rows`，按钮 `action.type=1`（回调，
+  不是把文字塞回输入框的 `type=2`），`permission.type=2`，同一 `group_id` 点一个其余变灰。
+- **容量**：官方上限 5 行、每行 5 个，所以最多 25 个；行宽按**最宽的按钮文本**决定
+  （≤6 字 5 列 / ≤10 字 4 列 / ≤14 字 3 列 / 更长 2 列），容量＝列数 × 5。`label` 上限 20 码点。
+  `choiceLimits.maxButtonsFor(labels, columns)` 把这层动态容量暴露出去，`/menu` 据此分页，
+  不会出现「切了 25 个却只能放下 10 个」导致整卡降级。排不下时整个降级为文字列表，不先截一半。
+- **列布局（v1.6）**：`Choice.columns` 声明「每行放几个」，`ChoiceStore` 取卡内最保守的那个，
+  连同 `maxButtonsFor(labels, columns)` 一起交给渠道。主菜单固定 **3 列**——标签都很短，
+  自适应会挤成 5 列，而 9 个操作正好排成 3×3；会话、工作区、模型这类带长 id 的列表
+  **单列**（一行一个），预设、推理（名字长短不一）同样单列；QQ 的单列容量＝5 行，
+  菜单分页跟着收，不会发出平台拒收的半份卡片。
+- **按钮文本＝「序号 + 按钮信息」**（v1.5）：卡片正文不再拼一遍编号列表，所有信息搬到按钮上，
+  一屏能显示的选项更多。只有**能回复序号**的界面才编号；只能用命令回复的导航卡片不编号
+  （否则桌面端敲个数字就会被当成选了菜单第一项）。原生提问/审批用选项自己的固定文本；
+  扩展命令或压不出短描述的项直接写指令（`/plan off`、`/status`），桌面端照着敲同样有效。
+  「原生 askquestion/approval 的后续动作」就属于这一类，见 `extensionNavigation()`。
+- **长 id 的按钮文本（v1.6）**：会话按钮写**「短hash 名称」**，不再重复 `/session session-` 前缀；
+  工作区写「名称 路径」、模型写「provider/model 名称」，都不带 `/workspace`、`/model`；装不下时
+  **省略中间、保留开头和结尾**（路径的头部说明它在哪，尾部才是要挑的那一级目录），
+  并尽量保住完整的最后一段——`…/project-name` 比 `…-name` 好认。
+  完整 id 仍在正文与 value 里，桌面端照着敲一样有效。
+- **单列按钮拿到更宽的预算（v1.7）**：`choiceLimits.maxButtonTextFor(columns)` 让渠道按列数给出
+  文本预算——QQ 单列按钮独占整行，给 40 码点（多列仍是 20）；真被平台拒收时整卡降级为文字列表，
+  不会丢信息。主菜单的「选择工作区」按钮改称**「切工作区」**，3 列方阵下短一点更好点。
+- **按钮上尽量填满一行（v1.8）**：工作区按钮是**「名称 路径」**（`workspaceChoiceButtonText()`，
+  名称最多占四成，路径省略中段保留根目录与最后一级）；模型按钮是**「provider/model 名称」**
+  （`modelChoiceButtonText()`，放不下名字就把名字截短，剩不足 6 个字时只留完整 id；
+  id 本身放不下才省略中间——开头是 provider、结尾是具体型号）。会话按钮仍是「短hash 名称」。
+- **回调**：网关订阅 `INTERACTION` intent（`1<<26`），收到 `INTERACTION_CREATE` 后先
+  `PUT /interactions/{id}` 回执 `{code:0}`（3 秒内，否则客户端一直转圈），再把
+  `data.resolved.button_data` 作为 `actionToken` 交给引擎；由 `ChoiceStore` 校验账号、
+  聊天、操作者与会话，渠道层不另做一套判权。
+- **回复**：正常优先挂入站消息的 `msg_id`；卡片 15 分钟有效、入站窗口只有 5 分钟，
+  过期后改用回调事件的 `event_id` 被动回复，不会点了旧卡片就没反应。
+- **降级**：旧版/桌面 QQ 不渲染按钮时显示 `unsupport_tips`，回复序号或文字仍然有效；
+  若机器人没有 `INTERACTION` 权限、网关以 4013/4014 断开，会自动摘掉该 intent 重连，
+  按钮退化为文字编号，不会把整条连接搭进去。
+
+- **卡片出按钮时不再列出选项**：移除上方编号列表是刻意的选择——按钮已带「序号 + 信息」。
+  代价是选项 `description` 不再显示；卡片发送失败时会自动回退到完整文字列表（含描述）。
+  菜单、审批、提问如此，**通知卡片**（网页会话的完成/失败提醒）仍然只有文字，详细模式
+  仍用 `/detail` 命令——它们不是一次交互，加按钮反而要维护一套跨会话的路由。
+
+## 4. 配置
+
+### 账号级（`~/.dsh/dsh-im-connect/channels.json`）
+
+```jsonc
+{
+  "channels": {
+    "qq_xxxxxxxx": {
+      "config": {
+        "notifyChatId": "g:0123456789ABCDEF", // 可选；g: 前缀表示群聊，缺省推给机器人主人
+        "notifyEnabled": "1",                 // "0" 关闭该账号的推送
+        "notifyEvents": "end,error,abort,max-tokens,pending" // 可选；空串表示一项都不发
+      }
+    }
+  }
+}
+```
+
+`notifyEvents` 的取值：`end`（完成）、`error`（失败 / 阻塞 / 中断，三项共用一个开关）、`abort`（用户手动停止）、
+`max-tokens`、`pending`（审批 / 回答 / 计划确认）。别名：`complete`→`end`、`aborted`→`abort`、
+`approval|question|plan`→`pending`。
+
+目标解析顺序：`notifyChatId` → `ownerOpenId`（连接时记录）→ 白名单首个用户 → 最近登记的聊天。
+
+### 插件级（profile 的 patch 层）
+
+```yaml
+- id: im-connect-fork
+  name: 'dsh-im-connect-fork'
+  config:
+    notifyNonIm: true        # 总开关，默认 true
+    notifyIntervalSecs: 5    # 单会话冷却，默认 5
+    notifySettleSecs: 1.2    # 收口静默期，默认 1.2；0 = 立刻发
+    notifyBodyChars: 600     # 精简摘要上限，默认 600（下限 50）
+    notifySubagent: false    # 子 Agent 是否也推，默认否
+    notifyVerbosity: brief   # brief（默认）/ detail：所有会话按详细渲染
+    notifyHistoryTurns: 3    # 详细模式带最近几轮，默认 3；0 关闭
+```
+
+### 聊天命令
+
+| 命令 | 作用 |
+| --- | --- |
+| `/notify` | 查看当前状态：开关、目标、最近一次走通的通路、最近失败原因 |
+| `/notify here` | 把当前聊天设为推送目标（群聊/私聊的 id 不同，不必手抄） |
+| `/notify off` / `on` | 关闭 / 开启该账号的推送 |
+| `/notify reset` | 清除显式目标与开关，回到默认（机器人主人） |
+| `/detail` | 查看账号默认与处于详细模式的会话 |
+| `/detail on <短id>` / `/detail off <短id>` | 按会话升级 / 恢复精简；不带 id 时用当前聊天绑定的会话 |
+| `/brief [短id]` | 等同于 `/detail off` |
+
+## 5. 与上游的差异
+
+| 文件 | 变更 |
+| --- | --- |
+| `src/engine/session-notify.ts` | 新增。回合快照、通知格式化、去重/限流、目标解析、`/notify` 契约、详细模式渲染与历史 |
+| `src/engine/detail-mode.ts` | 新增。详细模式名单：按会话升级、落盘、上限与淘汰 |
+| `src/channels/qq.ts` | 新增 `sendNotification()` 与 `isQqProactiveRejection()`；记录入站时间与被动回复配额；`sendText()` 增加 `reply`/`active` 路由、`keyboard` 与 `event_id`；新增 `sendChoices()`、`INTERACTION_CREATE` 回调与 intent 降级 |
+| `src/engine/types.ts` | 新增 `NotificationMode`、`NotificationUnavailable`、`ChannelAdapter.sendNotification?` |
+| `src/engine/gateway.ts` | 全局会话事件接入通知器；审批/提问在无绑定时只提醒；新增 `/notify` 与 `/detail`；`NotifyWiring` |
+| `src/manager.ts` | 推送目标解析、账号级配置读写、通知器接线 |
+| `src/index.ts` | `notifyNonIm` / `notifyIntervalSecs` / `notifySettleSecs` / `notifyBodyChars` / `notifySubagent` / `notifyVerbosity` / `notifyHistoryTurns` 插件配置 |
+| `src/engine/command-messages.ts`、`chat-commands.ts` | 新增文案的中英对照与 `/help` 说明 |
+| `tests/session-notify.test.mjs`、`tests/qq-notify.test.mjs` | 新增 35 个用例 |
+| `tests/detail-mode.test.mjs` | 详细模式名单、渲染、历史采集与 `/detail` 命令，11 个用例 |
+| `tests/qq-choices.test.mjs` | 内联键盘载荷、单聊/群聊回调、回执与 `event_id` 回复，6 个用例 |
+| `COVERAGE.md` | 与 tlnotify README 的逐条对照（覆盖 / 部分 / 未覆盖） |
+
+IM 会话的投递路径、交付记录、`/delivery` 补发、话题命名等逻辑一行未改。
+
+## 6. 安装与升级
+
+仓库：<https://github.com/WayneFerdon/dsh-im-connect>
+
+```bash
+npm install            # 依赖
+npm run build          # tsc + 客户端产物（会按 -fork 身份改写 lib/client.js）
+npm test               # 构建后跑全量用例
+npm pack --ignore-scripts   # 产出 dsh-im-connect-fork-<版本>.tgz
+```
+
+装进 profile（`desktop` 由 Electron 应用独占，用 CLI 的 plugin 子命令装依赖即可）：
+
+```bash
+# 从源码目录装（推荐：改完只要 npm run build，再跑一次这条刷新）
+dsh plugin --profile desktop add file:C:/Users/WayneFerdon/WorkBuddy/ds-im-connect-fork/source
+
+# 或从打包产物装（更接近发布形态）
+dsh plugin --profile desktop add file:<绝对路径>/dsh-im-connect-fork-1.4.0.tgz
+```
+
+`dsh plugin add` 会把它同时写进 `package.json` 的 `dependencies` 和
+`dsh.profile.bundles`，**下次启动 DSH 时生效**（bundle 是启动时组合的，不会热加载）。
+
+- **与上游并存**：包名、插件名、状态目录、HTTP 前缀、客户端插槽 id 全部带 `-fork`（见第 0 节），
+  两者可以同时出现在 `bundles` 里。设置页会出现两个条目：「IM助理」与「IM助理·Fork」。
+- **同一个 QQ 机器人只能接一个**：两个插件都要收消息时必须配不同的 AppID，或只让其中一个
+  `receiveEnabled: true`。
+- **状态不共享**：fork 从空配置开始，不会去读上游的 `channels.json`。要把现有账号迁过来：
+  `cp ~/.dsh/dsh-im-connect/channels.json ~/.dsh/dsh-im-connect-fork/`，然后在新面板里确认接收开关。
+- **在线更新默认关闭**：本包没有发布到 npm，打开只会一直「检查失败」。需要时在 profile 补丁里写
+  `updater: true`。
+- 仓库已包含构建产物 `lib/`，宿主直接加载它；改完源码务必重新 `npm run build`。
+- 从源码目录安装时 pnpm 用**硬链接**把文件挂进 profile：`npm run build` 之后已安装的插件立刻是新代码，
+  不必重装。只有**新增**文件（例如新模块）才需要再跑一次 `dsh plugin add`，否则 profile 里没有那个文件。
+
+## 7. 验证
+
+- `npm run build` 通过。
+- `node --test tests/*.test.mjs`：1297 通过 / 17 失败。这 17 项在本 fork 的基线上就是失败的
+  （`ApprovalBroker` 定时器、钉钉回执、Telegram 长回复、合并窗口），与本次改动无关。
+- `tests/adapter-host.test.mjs` 用**真实的 `@deepseek-ai/cordis` Context**（devDep 钉在 0.2.1-rc.3）
+  调 `apply()`，断言：API 前缀是 `/api/dsh-im-connect-fork`、更新端点用 fork 包名、状态目录落在
+  `$DSH_HOME/dsh-im-connect-fork`、启动日志写出 `[boot] apply 完成`、没有残留上游路径。
+- `tests/identity.test.mjs` 锁住服务端常量、构建脚本、`package.json`、`cordis.patch.yml` 与
+  `lib/client.js` 五处身份一致；上游客户端锚点变化会让构建直接失败。
+
+## 8. 已知边界
+
+- **群里主动推送**通常不可用，群聊目标实际会走被动回退，因此需要群内最近有人 @ 过机器人。
+- **插件重启后没有 `msg_id`**，此时只能主动推送；主动推送又被拒时通知会丢，`/notify` 会留下失败原因。
+- **被动回退只在同一聊天内**。跨聊天借用别人的 `msg_id` 虽然能提高送达率，但会把网页会话的内容推进
+  另一个群，属于隐私降级，这里不做。
+- 通知正文是纯文本 + 轻量 markdown，不带动图表/附件；完整结果和文件仍在网页会话里。
+- **通知卡片没有按钮**：`sendNotification` 只发文本；菜单/审批/提问的按钮不适用于这种一次性提醒。
+  也没有「回复某条通知就回到那个网页会话」的回注——要继续聊，先用 `/sessions` 接续。
+- **详细模式没有按钮**：`/detail` 是唯一入口；精简通知的元信息行会带「看细节 /detail 短id」，
+  复制回来即可。升级只影响之后的通知——已发出的消息平台没有编辑接口。
+- **详细模式的历史在内存**：进程重启后，第一轮通知的「最近 N 轮」是空的；名单本身不丢。
+- tlnotify README 里的**通知按钮**（会话短id / 详细模式）、三层回复路由、`/mode` 会话范围、
+  设置页，本 fork 都没有实现，逐条理由见 [COVERAGE.md](COVERAGE.md)。IM 会话内的菜单、审批、
+  提问按钮已经补齐（见 3.2）。

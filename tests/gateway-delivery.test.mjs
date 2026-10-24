@@ -173,3 +173,80 @@ for (const mode of ['completed', 'error', 'disabled', 'switched', 'waiting', 'ne
   else assert.deepEqual(sent, ['Answer'])
   assert.equal(engine.choices.resolve('qq', { chatId: 'user-1', userId: 'u', kind: 'dm', text: '1' }, sessionId), undefined)
 })
+
+for (const kind of ['error', 'blocked', 'interrupted', 'max-tokens']) test(`非 IM 发起的回合以 ${kind} 收口时补一条兜底说明`, async t => {
+  const { engine, handlers, sessionId } = makeFailingEngine(t)
+  t.after(() => engine.dispose())
+  const sent = []
+  engine.register({ id: 'qq', label: 'QQ', maxMessageLength: 2000, start() {}, stop() {}, setMessageHandler() {}, status: () => 'connected',
+    send: async (_, text) => { sent.push(text) } })
+  engine.ctx.get = () => undefined
+  engine.resolveCommandPermissions = () => ({ dm: { enabled: true, users: [] }, group: { enabled: true, users: [] } })
+  engine.addAllowed('qq', 'u')
+  const emit = event => handlers['session/event']({ id: sessionId }, event)
+  await emit({ type: 'turn/start', data: { turn: 1 } })
+  await emit({ type: 'turn/end', data: { turn: 1, reason: { kind, error: { message: '工具执行超时' } } } })
+  await sleep(20)
+  assert.equal(sent.length, 1, '没有进度卡片接管的回合也要出声')
+  assert.match(sent[0], /^\[(失败|已阻塞|异常中断|达到上限)\]/)
+  assert.match(sent[0], /工具执行超时/)
+})
+
+test('非 IM 发起的回合正常完成时保持安静，aborted 也不打扰', async t => {
+  const { engine, handlers, sessionId } = makeFailingEngine(t)
+  t.after(() => engine.dispose())
+  const sent = []
+  engine.register({ id: 'qq', label: 'QQ', maxMessageLength: 2000, start() {}, stop() {}, setMessageHandler() {}, status: () => 'connected',
+    send: async (_, text) => { sent.push(text) } })
+  engine.ctx.get = () => undefined
+  engine.resolveCommandPermissions = () => ({ dm: { enabled: true, users: [] }, group: { enabled: true, users: [] } })
+  engine.addAllowed('qq', 'u')
+  const emit = event => handlers['session/event']({ id: sessionId }, event)
+  await emit({ type: 'turn/start', data: { turn: 1 } })
+  await emit({ type: 'turn/end', data: { turn: 1, reason: { kind: 'completed' } } })
+  await sleep(20)
+  assert.deepEqual(sent, [], 'completed 不补发，避免工具回合刷屏')
+  await emit({ type: 'turn/start', data: { turn: 2 } })
+  await emit({ type: 'turn/end', data: { turn: 2, reason: { kind: 'aborted', reason: { kind: 'user' } } } })
+  await sleep(20)
+  assert.deepEqual(sent, [], 'aborted 多半就是 QQ 里的 /stop，命令已经回过话')
+})
+
+test('审批详情再长也留着按钮：正文先分片发完，最后一屏做成卡片', async (t) => {
+  const dir = mkdtempSync(join(tmpdir(), 'im-gw-long-approval-'))
+  t.after(() => rmSync(dir, { recursive: true, force: true }))
+  const store = new SessionMapStore(join(dir, 'sessions.json'))
+  const sessionId = 'im:qq:dm:1700000000000:user-1'
+  store.upsert('qq:dm:user-1', { sessionId, channel: 'qq', kind: 'dm', chatId: 'user-1', title: '测试', updatedAt: '2026-08-17T00:00:00.000Z' })
+  const handlers = {}
+  const ctx = { on: (name, fn) => { handlers[name] = fn; return () => {} } }
+  const logs = []
+  const engine = new ImEngine(ctx, store, new SeenStore(join(dir, 'seen.json')),
+    { cwd: dir, provider: 'p', model: 'm', agentPreset: 'standard', mergeTimeoutSecs: 1, permissionPreset: 'danger-full-access' },
+    (line) => logs.push(line))
+  t.after(() => engine.dispose())
+  const texts = []
+  const cards = []
+  engine.register({
+    id: 'qq',
+    label: 'QQ',
+    maxMessageLength: 2000,
+    choiceLimits: { maxButtons: 25, maxTextLength: 1500 },
+    start() {},
+    stop() {},
+    setMessageHandler() {},
+    status: () => '已连接',
+    async send(_chatId, text) { texts.push(text) },
+    async sendChoices(_message, text, buttons) { cards.push({ text, buttons }); return { close: async () => {} } },
+  })
+  // 提权理由很长（命令 + 环境说明）：以前整张卡片会因为超长直接没有按钮。
+  void handlers['approval/request'](
+    { agent: { session: { id: sessionId } }, toolName: 'bash', callId: 'call-long', reason: '需要提权：'.padEnd(3000, 'X') },
+    () => new Promise(() => {}),
+  )
+  await waitFor(() => cards.length === 1)
+  assert.deepEqual(cards[0].buttons.map(button => button.label), ['1 批准一次', '2 拒绝'])
+  assert.ok(texts.length >= 1, '前面的详情按正文分片先发')
+  assert.match(cards[0].text, /请精准回复/, '最后一屏带着作答提示进卡片')
+  assert.ok([...cards[0].text].length <= 1500, '卡片正文不超渠道上限')
+})

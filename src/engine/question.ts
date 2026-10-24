@@ -77,7 +77,7 @@ export function formatUserQuestion(
   question: UserQuestionItem,
   index: number,
   total: number,
-  options: { requiresMention?: boolean; selected?: ReadonlySet<number> } = {},
+  options: { requiresMention?: boolean; selected?: ReadonlySet<number>; withButtons?: boolean } = {},
 ): string {
   const progress = total > 1 ? `（${index + 1}/${total}）` : ''
   const lines = [replyText('DeepSeek Harness 需要你补充信息{0}：', progress)]
@@ -89,7 +89,12 @@ export function formatUserQuestion(
   if (detail) lines.push('', detail)
 
   const choices = question.options ?? []
-  if (choices.length > 0) {
+  if (choices.length === 0) {
+    lines.push('', replyText('请直接回复你的答案。'))
+  } else if (options.withButtons) {
+    // 选项已经在按钮上，「序号 + 信息」都在那儿，卡片正文不再重复列一遍。
+    lines.push('', replyText('点击按钮，或回复选项序号、文字；多选用逗号分隔。'))
+  } else {
     lines.push('')
     choices.forEach((choice, choiceIndex) => {
       const description = nonEmptyText(choice.description)
@@ -101,8 +106,6 @@ export function formatUserQuestion(
     lines.push('', question.multiSelect === true
       ? replyText('请回复选项序号或文字；多选用逗号分隔，也可补充其他内容。')
       : replyText('请回复一个选项序号或文字，也可直接输入其他答案。'))
-  } else {
-    lines.push('', replyText('请直接回复你的答案。'))
   }
   if (options.requiresMention) lines.push('', replyText('群聊中请 @机器人 后发送答案。'))
   return lines.join('\n')

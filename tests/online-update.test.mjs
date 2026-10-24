@@ -6,6 +6,7 @@ import { createServer } from 'node:http'
 import test from 'node:test'
 import { ChannelManager } from '../lib/manager.js'
 import { registerPluginUpdater } from '../lib/plugin-updater.js'
+import { API_BASE, PACKAGE_NAME, UPDATE_ENDPOINT } from '../lib/identity.js'
 
 test('在线更新开关：管理器方法、持久化、HTTP API 与更新器门控', async () => {
   const temporary = await mkdtemp(join(tmpdir(), 'dsh-im-update-test-'))
@@ -74,13 +75,13 @@ test('在线更新开关：管理器方法、持久化、HTTP API 与更新器�
     }
     manager.registerApi(serverCtx)
     registerPluginUpdater(serverCtx, {
-      endpoint: '/api/michengai/dsh-im-connect/update',
-      packageName: '@michengai/dsh-im-connect',
+      endpoint: UPDATE_ENDPOINT,
+      packageName: PACKAGE_NAME,
       manifestUrl: new URL('../package.json', import.meta.url),
       isEnabled: async () => manager.isUpdateEnabled(),
     })
     assert.ok(prefixRoute, 'API 路由必须成功注册')
-    assert.ok(exactRoutes.has('/api/michengai/dsh-im-connect/update'), 'update 路由必须成功注册')
+    assert.ok(exactRoutes.has(UPDATE_ENDPOINT), 'update 路由必须成功注册')
 
     const server = createServer((req, res) => {
       const url = new URL(req.url, 'http://127.0.0.1')
@@ -90,8 +91,8 @@ test('在线更新开关：管理器方法、持久化、HTTP API 与更新器�
       return prefixRoute.handler(req, res)
     })
     await new Promise((resolve) => server.listen(0, '127.0.0.1', resolve))
-    const baseUrl = `http://127.0.0.1:${server.address().port}/api/dsh-im-connect/online-update`
-    const updateUrl = `http://127.0.0.1:${server.address().port}/api/michengai/dsh-im-connect/update`
+    const baseUrl = `http://127.0.0.1:${server.address().port}${API_BASE}/online-update`
+    const updateUrl = `http://127.0.0.1:${server.address().port}${UPDATE_ENDPOINT}`
     const headers = { 'content-type': 'application/json', 'x-dsh-im-connect-client': '1' }
 
     try {
@@ -188,7 +189,7 @@ test('在线更新开关：管理器方法、持久化、HTTP API 与更新器�
 
     const lockedServer = createServer((req, res) => lockedPrefixRoute.handler(req, res))
     await new Promise((resolve) => lockedServer.listen(0, '127.0.0.1', resolve))
-    const lockedBaseUrl = `http://127.0.0.1:${lockedServer.address().port}/api/dsh-im-connect/online-update`
+    const lockedBaseUrl = `http://127.0.0.1:${lockedServer.address().port}${API_BASE}/online-update`
 
     try {
       const getRes = await fetch(lockedBaseUrl)

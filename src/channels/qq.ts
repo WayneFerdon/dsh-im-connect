@@ -1,6 +1,8 @@
 /** QQ 开放平台机器人：官方 WebSocket 网关，不是个人 QQ 号。 */
 import { channelNotice, localizeReason } from '../engine/command-locale.js'
-import type { ChannelAdapter, ImMedia, ImMessage, ReplyStream } from '../engine/types.js'
+import type { ChannelAdapter, ImMedia, ImMessage, NotificationMode, ReplyStream } from '../engine/types.js'
+import { NotificationUnavailable } from '../engine/types.js'
+import { ChoiceSendError, choiceSendError } from '../engine/choice-delivery.js'
 import { timeoutSignal } from '../engine/abort.js'
 import { splitText } from '../engine/split.js'
 import { diagnosticJson, probe, requireDiagnostic } from './diagnostics.js'
@@ -9,7 +11,7 @@ import { validateAdditionalImageHosts } from './image-host-policy.js'
 import { KeyedSerialQueue } from '../engine/keyed-queue.js'
 import { MAX_CHANNEL_IMAGES, channelImageFailureReason, channelImageDownloadHost, requestChannelBytes, imageMedia, fileMedia } from './channel-image-download.js'
 import { afterPartialDelivery, DeliveryRejected } from '../engine/deferred-delivery.js'
-import { isQqMarkdownRejection, prepareQqMarkdown, QQ_MARKDOWN_MAX_CODEPOINTS, readQqErrCode, toQqPlainText } from './qq-markdown.js'
+import { isQqMarkdownRejection, prepareQqMarkdown, QQ_MARKDOWN_MAX_CODEPOINTS, readQqErrCode, toQqPlainText, clampQqMarkdown } from './qq-markdown.js'
 
 export interface QqChannelConfig {
   appId?: string
@@ -54,16 +56,150 @@ interface QQMessage {
 interface ChatTarget {
   kind: 'dm' | 'group'
   lastMsgId?: string
+  /** 最近一条入站消息的到达时间；被动回复窗口从这里起算。 */
+  lastInboundAt?: number
+  /** 这条入站消息已经用掉的被动回复次数，官方上限 5 次。 */
+  passiveReplies: number
   seq: number
+}
+
+/**
+ * 一次按钮回调的状态。
+ *
+ * INTERACTION_CREATE 的 id 既能 PUT 回执，也能当被动消息的 `event_id`，二选一；
+ * 卡片有效期比入站消息的被动窗口长，点旧卡片全靠它，所以单独记账。
+ */
+interface InteractionState {
+  id: string
+  at: number
+  /** 这条 event_id 已经发出去的消息数；官方单聊 4 次、群聊 5 次。 */
+  replies: number
+  /** 已经回应过这次交互（发过消息或 PUT 过），不能再占用。 */
+  answered: boolean
+  timer?: ReturnType<typeof setTimeout>
+}
+
+/** INTERACTION_CREATE：用户点了消息按钮。只处理 type=11（内联键盘）。 */
+interface QQInteractionEvent {
+  id?: string
+  type?: number
+  scene?: string
+  chat_type?: number
+  user_openid?: string
+  group_openid?: string
+  group_member_openid?: string
+  data?: {
+    type?: number
+    resolved?: { button_data?: string; button_id?: string; message_id?: string }
+  }
 }
 
 const TOKEN_URL = 'https://bots.qq.com/app/getAppAccessToken'
 const API = 'https://api.sgroup.qq.com'
 const GATEWAY_PATH = '/gateway'
 const GROUP_AND_C2C_INTENT = 1 << 25
+/** INTERACTION（1<<26）：不订阅就收不到按钮回调。 */
+const INTERACTION_INTENT = 1 << 26
+/**
+ * QQ 内联键盘：官方上限 5 行、每行 5 个，label 上限取 20（超过平台会拒收）。
+ *
+ * 行宽由最宽的按钮决定——短标签可以排到 5 列，长标签只能排 2~3 列，容量因此是
+ * 动态的：`maxButtonsFor` 按实际按钮文本算，菜单分页据此切页，不会再出现「切了
+ * 25 个却只能放下 10 个」的整卡降级。
+ */
+const QQ_KEYBOARD_ROWS = 5
+const QQ_KEYBOARD_COLUMNS = 5
+const QQ_KEYBOARD_MAX_BUTTONS = 25
+const QQ_BUTTON_LABEL_MAX = 20
+/**
+ * 单列按钮独占一整行，宽度是 5 列按钮的近 5 倍，「名称 + 路径」「provider/model 名称」
+ * 这类长文本才有意义——官方对 label 的字数说明是「最多 10 字符」，实测 20 字符照常渲染，
+ * 整行按钮放宽到 40；真被平台拒收时整卡降级为文字列表，不会丢信息。
+ */
+const QQ_BUTTON_LABEL_WIDE = 40
+
+function qqKeyboardColumns(width: number): number {
+  if (width <= 6) return 5
+  if (width <= 10) return 4
+  if (width <= 14) return 3
+  return 2
+}
+
+function qqKeyboardWidth(labels: readonly string[]): number {
+  return labels.reduce((width, label) => Math.max(width, [...label].length), 0)
+}
+
+/** 卡片指定列数时按它排（单列给长 id 列表用），否则按最宽按钮自适应。 */
+function qqKeyboardPerRow(labels: readonly string[], columns?: number): number {
+  if (Number.isFinite(columns) && (columns as number) >= 1) return Math.min(Math.round(columns as number), QQ_KEYBOARD_COLUMNS)
+  return qqKeyboardColumns(Math.min(qqKeyboardWidth(labels), QQ_BUTTON_LABEL_MAX))
+}
+
+function qqKeyboardCapacity(labels: readonly string[], columns?: number): number {
+  return Math.min(QQ_KEYBOARD_MAX_BUTTONS, qqKeyboardPerRow(labels, columns) * QQ_KEYBOARD_ROWS)
+}
 const MAX_MESSAGE_IMAGE_BYTES = 20 * 1024 * 1024
 const MAX_QQ_QUOTE_CHARS = 8000
 const MAX_QQ_QUOTE_ELEMENTS = 100
+
+/** 被动回复窗口：官方 5 分钟，留 30 秒余量，避免正好卡在边界上被平台拒绝。 */
+const PASSIVE_REPLY_WINDOW_MS = 4.5 * 60_000
+/**
+ * 同一条入站消息的被动回复上限：官方 5 次，这里留一次余量。
+ * 超限后只能主动推送，否则平台会静默去重或直接报错。
+ */
+const PASSIVE_REPLY_LIMIT = 4
+
+/**
+ * 按钮回调的回执推迟多久（毫秒）。
+ *
+ * 官方：同一个 interaction_id 只能回应一次——要么 `PUT /interactions/{id}` 回执，
+ * 要么带着 `event_id` 发一条被动消息（官方把后者也列为「对事件的回复」）。先 PUT
+ * 会把 event_id 消耗掉，此后再发消息一律 40034025「请求参数event_id无效」，点按钮
+ * 就变成彻底没反应。所以回执延后：引擎在这个窗口里回了话，就用 event_id 把内容
+ * 发出去（既回应事件又送到内容）；一直没话说才 PUT 兜底，客户端不会一直转圈。
+ */
+const INTERACTION_ACK_DELAY_MS = 2_500
+/**
+ * event_id 的可用窗口。
+ *
+ * 官方：单聊被动消息 60 分钟 4 次、群聊 5 分钟 5 次。卡片本身 15 分钟有效，取小。
+ */
+const INTERACTION_EVENT_WINDOW_MS = 15 * 60_000
+
+/** 平台说「你引用的 msg_id / event_id 不能用」的错误码与措辞。 */
+const INVALID_REFERENCE_CODES = new Set([40034025])
+const INVALID_REFERENCE_TEXT = /(?:event_id|msg_id)\s*无效|invalid\s+(?:event_id|msg_id)/i
+
+/** 被动引用的 msg_id / event_id 已经过期或被用掉：换一条通路即可，不是内容问题。 */
+export function isQqInvalidReference(error: unknown): boolean {
+  if (!error || typeof error !== 'object') return false
+  const errCode = (error as { errCode?: unknown }).errCode
+  if (typeof errCode === 'number' && INVALID_REFERENCE_CODES.has(errCode)) return true
+  const message = error instanceof Error ? error.message : ''
+  return INVALID_REFERENCE_TEXT.test(message)
+}
+
+/** 平台说明「主动消息没有权限 / 额度已用完」的官方错误码。 */
+const PROACTIVE_REJECT_CODES = new Set([11244, 22009])
+
+/** 错误文本里的主动推送拒绝信号；不同接口对同一件事的措辞并不统一。 */
+const PROACTIVE_REJECT_TEXT = /allow.?proactive|proactive|主动消息|主动发送|主动推送|robot.*(?:disabled|closed)|11244|22009/i
+
+/**
+ * 平台是否明确拒绝「主动推送」。
+ *
+ * 只认官方错误码或措辞：普通 403 也可能只是机器人自身权限不足，超时和断网更
+ * 不代表没有主动消息权限。把它们当拒绝，会让通知在无关故障时白白降级到一条
+ * 大概率也已过期的被动回复上。
+ */
+export function isQqProactiveRejection(error: unknown): boolean {
+  if (!error || typeof error !== 'object') return false
+  const errCode = (error as { errCode?: unknown }).errCode
+  if (typeof errCode === 'number' && PROACTIVE_REJECT_CODES.has(errCode)) return true
+  const message = error instanceof Error ? error.message : ''
+  return PROACTIVE_REJECT_TEXT.test(message)
+}
 
 /** QQ 入站文本统一换行，不改正文的多行结构。 */
 function normalizeQqNewlines(text: string): string {
@@ -209,6 +345,14 @@ export function createQqChannel(config: QqChannelConfig, log: (line: string) => 
   let stableTimer: ReturnType<typeof setTimeout> | undefined
   let reconnectAttempts = 0
   let stopped = false
+  /**
+   * 按钮回调 intent 是否可用。
+   *
+   * 个别机器人没有 INTERACTION 权限，带上 1<<26 会让网关直接以 4013/4014 断开；
+   * 那样连原来的文字对话都没了。遇到这两类关闭码就摘掉该 bit 重连，按钮退化为
+   * 文字编号，其余功能不受影响。
+   */
+  let interactionIntentEnabled = true
   let seq: number | null = null
   let accessToken = ''
   // 提前 5 分钟刷新；WebSocket 靠心跳可长期在线，不主动换 token 会在两小时后全线 401
@@ -217,6 +361,8 @@ export function createQqChannel(config: QqChannelConfig, log: (line: string) => 
   let lifecycle: AbortController | undefined
   let markdownDisabled = false
   const targets = new Map<string, ChatTarget>()
+  /** 每个聊天最近一次未结算的按钮回调；结算完就删，定时器不常驻。 */
+  const interactions = new Map<string, InteractionState>()
 
   function scheduleReconnect(): void {
     if (stopped || reconnectTimer) return
@@ -297,11 +443,138 @@ export function createQqChannel(config: QqChannelConfig, log: (line: string) => 
 
   function remember(chatId: string, kind: 'dm' | 'group', messageId?: string): void {
     const prev = targets.get(chatId)
+    // 换了一条入站消息就是新的被动回复配额；同一条消息的重复投递不清零。
+    const rotated = Boolean(messageId) && messageId !== prev?.lastMsgId
     targets.set(chatId, {
       kind,
       lastMsgId: messageId || prev?.lastMsgId,
+      ...(messageId ? { lastInboundAt: Date.now() } : prev?.lastInboundAt !== undefined ? { lastInboundAt: prev.lastInboundAt } : {}),
+      passiveReplies: rotated ? 0 : prev?.passiveReplies ?? 0,
       seq: prev?.seq ?? 0,
     })
+  }
+
+  /**
+   * 记住按钮回调的 event_id，并安排兜底回执。
+   *
+   * 卡片 15 分钟有效，而入站消息的被动窗口只有 5 分钟；点旧卡片的回复要靠它。
+   * 不改动 lastMsgId：正常消息回复仍优先用 msg_id，它更稳定。
+   */
+  function openInteraction(chatId: string, eventId: string | undefined): void {
+    // 上一条交互还没回应就来了新的：先把它兜底回掉，别让前一个按钮一直转圈。
+    closeInteraction(chatId)
+    if (!eventId) return
+    const state: InteractionState = { id: eventId, at: Date.now(), replies: 0, answered: false }
+    state.timer = setTimeout(() => { acknowledge(state) }, INTERACTION_ACK_DELAY_MS)
+    interactions.set(chatId, state)
+  }
+
+  /** 用 PUT 回执回应这次交互；回执与带 event_id 发消息只能选一个。 */
+  function acknowledge(state: InteractionState): void {
+    if (state.answered) return
+    state.answered = true
+    if (state.timer) { clearTimeout(state.timer); state.timer = undefined }
+    void acknowledgeInteraction(state.id)
+  }
+
+  /** 消息已经借 event_id 发出去了：这次交互就算回应过，不用再 PUT。 */
+  function settleInteraction(chatId: string): void {
+    const state = interactions.get(chatId)
+    if (!state || state.answered) return
+    state.answered = true
+    if (state.timer) { clearTimeout(state.timer); state.timer = undefined }
+  }
+
+  /** 这条 event_id 用不了了：收摊并兜底回执，避免客户端一直转圈。 */
+  function closeInteraction(chatId: string): void {
+    const state = interactions.get(chatId)
+    if (!state) return
+    interactions.delete(chatId)
+    acknowledge(state)
+  }
+
+  /** 3 秒内必须回应，否则客户端一直转圈；回执失败只记日志，不能影响决定本身。
+   *
+   * 只在「没有借 event_id 发出消息」时兜底使用：两者共用同一个 interaction_id。
+   */
+  async function acknowledgeInteraction(id: string | undefined): Promise<void> {
+    if (!id) return
+    try {
+      await qqFetch(`/interactions/${encodeURIComponent(id)}`, { method: 'PUT', body: JSON.stringify({ code: 0 }) })
+    } catch (error) {
+      log(`[qq] 按钮回执失败: ${error instanceof Error ? error.message : String(error)}`)
+    }
+  }
+
+  /**
+   * 用户点了卡片按钮。
+   *
+   * QQ 只推 `INTERACTION_CREATE`，把按钮的 data 原样带回来；这里把它翻译成一条
+   * 带 actionToken 的空消息交给引擎，后续由 ChoiceStore 校验账号、聊天、操作者
+   * 与会话——不在渠道层自己判权，避免和引擎的白名单出现两套标准。
+   */
+  async function receiveInteraction(event: QQInteractionEvent | undefined): Promise<void> {
+    // 只认消息按钮（11）；快捷菜单、点赞、授权等事件不需要也不是我们能处理的。
+    if (!event || event.type !== 11) return
+    const isGroup = event.scene === 'group' || event.chat_type === 1
+    const chatId = isGroup ? `g:${event.group_openid ?? ''}` : (event.user_openid ?? '')
+    const userId = isGroup ? (event.group_member_openid ?? '') : (event.user_openid ?? '')
+    const token = event.data?.resolved?.button_data ?? ''
+    // 先登记事件再交给引擎：回执延后到 INTERACTION_ACK_DELAY_MS，期间引擎若回了话就
+    // 用 event_id 发送（本身就是对事件的回应）；一直没话说才由定时器 PUT 兜底。
+    openInteraction(chatId, event.id)
+    if (!chatId || !userId || !token) {
+      log('[qq] 按钮回调缺少目标或数据，已确认但不再处理')
+      return
+    }
+    await handler?.({
+      chatId,
+      userId,
+      text: '',
+      actionToken: token,
+      kind: isGroup ? 'group' : 'dm',
+      addressed: true,
+      context: {
+        ...(event.id ? { interactionId: event.id } : {}),
+        ...(event.data?.resolved?.button_id ? { buttonId: event.data.resolved.button_id } : {}),
+      },
+    })
+  }
+
+  /**
+   * 可供回退的被动回复 msg_id。
+   *
+   * 只有在窗口内、且这条入站消息的配额没用完时才返回：过期的 msg_id 发出去也
+   * 会被平台拒绝，提前判断能把「没有通路」和「发失败」分开。
+   */
+  function passiveReplyId(chatId: string): string | undefined {
+    const target = targets.get(chatId)
+    if (!target?.lastMsgId || target.lastInboundAt === undefined) return undefined
+    if (Date.now() - target.lastInboundAt > PASSIVE_REPLY_WINDOW_MS) return undefined
+    if (target.passiveReplies >= PASSIVE_REPLY_LIMIT) return undefined
+    return target.lastMsgId
+  }
+
+  /**
+   * 还能用来发被动消息的那条按钮回调 event_id。
+   *
+   * 已经 PUT 回执过的（或回复次数用尽的）就不能再用了——回执与发消息是同一份额度。
+   */
+  function usableEventId(chatId: string): string | undefined {
+    const state = interactions.get(chatId)
+    if (!state) return undefined
+    if (state.answered || Date.now() - state.at > INTERACTION_EVENT_WINDOW_MS) {
+      closeInteraction(chatId)
+      return undefined
+    }
+    if (state.replies >= PASSIVE_REPLY_LIMIT) return undefined
+    return state.id
+  }
+
+  /** 记一次 event_id 用量；配额按官方的每条事件 4~5 次留余量。 */
+  function noteEventReply(chatId: string): void {
+    const state = interactions.get(chatId)
+    if (state) state.replies += 1
   }
 
   async function connect(): Promise<void> {
@@ -344,7 +617,7 @@ export function createQqChannel(config: QqChannelConfig, log: (line: string) => 
             op: 2,
             d: {
               token: `QQBot ${accessToken}`,
-              intents: GROUP_AND_C2C_INTENT,
+              intents: GROUP_AND_C2C_INTENT | (interactionIntentEnabled ? INTERACTION_INTENT : 0),
               shard: [0, 1],
             },
           }))
@@ -363,6 +636,10 @@ export function createQqChannel(config: QqChannelConfig, log: (line: string) => 
             stableTimer = setTimeout(() => { reconnectAttempts = 0 }, 60_000)
             statusText = '已连接'
             log('[qq] 网关就绪')
+            break
+          }
+          if (t === 'INTERACTION_CREATE') {
+            await receiveInteraction(payload.d as QQInteractionEvent | undefined)
             break
           }
           if (t === 'C2C_MESSAGE_CREATE' || t === 'GROUP_AT_MESSAGE_CREATE') {
@@ -457,6 +734,12 @@ export function createQqChannel(config: QqChannelConfig, log: (line: string) => 
       if (!stopped) {
         const detail = ev.code === 4004 ? '：鉴权失败，将刷新 AccessToken' : ''
         log(`[qq] 连接断开（${ev.code}${detail}）`)
+        // 4013 = intents 无效，4014 = intents 无权限。先摘掉按钮回调再试一次，
+        // 别为了按钮把整条连接搭进去。
+        if ((ev.code === 4013 || ev.code === 4014) && interactionIntentEnabled) {
+          interactionIntentEnabled = false
+          log('[qq] 平台不允许按钮回调 intent，按钮降级为文字编号后重连')
+        }
         scheduleReconnect()
       }
     }
@@ -465,7 +748,19 @@ export function createQqChannel(config: QqChannelConfig, log: (line: string) => 
     }
   }
 
-  async function sendText(chatId: string, text: string): Promise<void> {
+  /**
+   * 发一条文本，返回本次实际走通的推送方式。
+   *
+   * `reply` 沿用绑定最近入站消息的被动回复，这是 IM 会话的既有行为；`active`
+   * 不带 msg_id，走平台主动推送。主动推送不需要用户刚说过话，但需要机器人拿到
+   * 主动消息权限，被拒的现象由 {@link isQqProactiveRejection} 识别。
+   */
+  async function sendText(
+    chatId: string,
+    text: string,
+    route: 'reply' | 'active' = 'reply',
+    options: { keyboard?: Record<string, unknown>; passiveMessageId?: string } = {},
+  ): Promise<NotificationMode> {
     const target = targets.get(chatId)
     const kind = target?.kind ?? (chatId.startsWith('g:') ? 'group' : 'dm')
     const openid = kind === 'group' ? chatId.replace(/^g:/, '') : chatId
@@ -473,54 +768,159 @@ export function createQqChannel(config: QqChannelConfig, log: (line: string) => 
     const path = kind === 'group'
       ? `/v2/groups/${openid}/messages`
       : `/v2/users/${openid}/messages`
-    const passiveId = targets.get(chatId)?.lastMsgId
-    const post = (body: Record<string, unknown>) => qqFetch(path, {
-      method: 'POST',
-      body: JSON.stringify(passiveId ? { ...body, msg_id: passiveId } : body),
-    })
-    const bumpSeq = () => {
-      const current = targets.get(chatId)
-      const seq = (current?.seq ?? 0) + 1
-      if (current) current.seq = seq
-      return seq
+    // 卡片要挂在自己那条命令上，不能等到聊天里出现更新的消息才发。
+    const passiveId = route === 'reply' ? options.passiveMessageId ?? targets.get(chatId)?.lastMsgId : undefined
+    const eventId = route === 'reply' && !passiveId ? usableEventId(chatId) : undefined
+    /**
+     * 被动引用的候选顺序：msg_id（最稳）→ event_id（按钮回调）→ 主动推送。
+     *
+     * 引用过期或被回执用掉时平台只拒这一条，内容本身没问题；逐级往下换一条通路，
+     * 点按钮才有回音，而不是整条消息无声消失。
+     */
+    type Reference = { kind: 'msg' | 'event' | 'active'; body: (seq: number) => Record<string, unknown> }
+    const references: Reference[] = []
+    if (passiveId) references.push({ kind: 'msg', body: seq => ({ msg_id: passiveId, msg_seq: seq }) })
+    if (eventId) references.push({ kind: 'event', body: () => ({ event_id: eventId }) })
+    references.push({ kind: 'active', body: seq => ({ msg_seq: seq }) })
+    let cursor = 0
+    const current = () => references[Math.min(cursor, references.length - 1)]!
+    /** 这个引用确认失效：清掉它，后面的发送不再踩同一个坑。 */
+    const drop = (reference: Reference): void => {
+      if (reference.kind === 'msg') {
+        const target = targets.get(chatId)
+        if (target) target.lastMsgId = undefined
+      } else if (reference.kind === 'event') {
+        // event_id 发不出去：兜底回执，别让按钮一直转圈。
+        closeInteraction(chatId)
+      }
+    }
+    const post = (body: Record<string, unknown>) => {
+      const reference = current()
+      const target = targets.get(chatId)
+      const seq = (target?.seq ?? 0) + 1
+      if (target) target.seq = seq
+      // 被动回复计入这条入站消息的配额；先记后用，宁可提前降级也不重复挤占。
+      if (reference.kind === 'msg' && target) target.passiveReplies = (target.passiveReplies ?? 0) + 1
+      if (reference.kind === 'event') noteEventReply(chatId)
+      // msg_seq 只与 msg_id 联合使用；event_id 是另一条被动通路，不混用。
+      return qqFetch(path, {
+        method: 'POST',
+        body: JSON.stringify({ ...body, ...(options.keyboard ? { keyboard: options.keyboard } : {}), ...reference.body(seq) }),
+      })
     }
     const plain = async (content: string) => {
       try {
-        await post({ content, msg_type: 0, msg_seq: bumpSeq() })
+        await post({ content, msg_type: 0 })
       } catch (error) {
         // 限流标记要原样保留，包一层新 Error 会让引擎失去「可安全重试」的依据。
-        if (!passiveId && !(error instanceof DeliveryRejected)) {
-          throw new Error(`QQ 发送失败，当前没有可用的被动回复 msg_id；请让用户重新发送一条消息。${error instanceof Error ? ` ${error.message}` : ''}`, { cause: error })
+        if (route === 'reply' && current().kind === 'active' && !(error instanceof DeliveryRejected)) {
+          throw new Error(`QQ 发送失败，当前没有可用的被动回复窗口（msg_id / event_id）；请让用户重新发送一条消息。${error instanceof Error ? ` ${error.message}` : ''}`, { cause: error })
         }
         throw error
       }
     }
     const prepared = prepareQqMarkdown(text)
-    if (!prepared) return
+    if (!prepared) return passiveId || eventId ? 'passive' : 'active'
     // 网关按 2000 切分后会加「（1/2）」前缀。略超上限的片不再切一次。
     const chunks = Array.from(prepared).length <= QQ_MARKDOWN_MAX_CODEPOINTS + 32
       ? [prepared]
       : splitText(prepared, QQ_MARKDOWN_MAX_CODEPOINTS)
     let delivered = false
     for (const chunk of chunks) {
-      try {
-        if (markdownDisabled) {
-          await plain(toQqPlainText(chunk))
-        } else {
-          try {
-            await post({ msg_type: 2, markdown: { content: chunk }, msg_seq: bumpSeq() })
-          } catch (error) {
-            if (!isQqMarkdownRejection(error)) throw error
-            if ((error as { errCode?: number }).errCode === 50056) markdownDisabled = true
-            log('[qq] markdown 被平台拒绝，回退纯文本')
+      let sent = false
+      while (!sent) {
+        const reference = current()
+        try {
+          if (markdownDisabled) {
             await plain(toQqPlainText(chunk))
+          } else {
+            try {
+              await post({ msg_type: 2, markdown: { content: chunk } })
+            } catch (error) {
+              if (!isQqMarkdownRejection(error)) throw error
+              if ((error as { errCode?: number }).errCode === 50056) markdownDisabled = true
+              log('[qq] markdown 被平台拒绝，回退纯文本')
+              await plain(toQqPlainText(chunk))
+            }
           }
+          // 借 event_id 发出去了：这次交互已经回应过，取消兜底回执。
+          if (reference.kind === 'event') settleInteraction(chatId)
+          sent = true
+        } catch (error) {
+          const next = references[Math.min(cursor + 1, references.length - 1)]!
+          if (!isQqInvalidReference(error) || next === reference) {
+            // 已经送出过前面的分片：整条重发会重复，不能再算「整条被拒收」。
+            throw delivered ? afterPartialDelivery(error) : error
+          }
+          log(`[qq] ${reference.kind === 'msg' ? 'msg_id' : 'event_id'} 被动回复失效，改用${next.kind === 'msg' ? 'msg_id' : next.kind === 'event' ? 'event_id' : '主动推送'}`)
+          drop(reference)
+          cursor += 1
         }
-      } catch (error) {
-        // 已经送出过前面的分片：整条重发会重复，不能再算「整条被拒收」。
-        throw delivered ? afterPartialDelivery(error) : error
       }
       delivered = true
+    }
+    return current().kind === 'active' ? 'active' : 'passive'
+  }
+
+  /**
+   * 非 IM 会话的通知投递：主动优先，被动兜底。
+   *
+   * 主动推送被平台明确拒绝时，借用最近一条入站消息的被动回复窗口；窗口过期或
+   * 配额用尽就把两条通路的结论一起抛出，交给调用方记日志，而不是静默丢弃。
+   */
+  async function sendNotification(chatId: string, text: string): Promise<NotificationMode> {
+    // 通知必须能整条重发：截到单片以内，回退时不会出现「前半段已发出、后半段重来」。
+    const single = clampQqMarkdown(text, QQ_MARKDOWN_MAX_CODEPOINTS - 64)
+    try {
+      return await sendText(chatId, single, 'active')
+    } catch (error) {
+      const fallback = passiveReplyId(chatId)
+      if (!isQqProactiveRejection(error)) throw error
+      if (!fallback) {
+        throw new NotificationUnavailable(`QQ 主动推送被平台拒绝，且当前没有可借用的被动回复 msg_id：${error instanceof Error ? error.message : String(error)}`)
+      }
+      log('[qq] 主动推送被平台拒绝，回退到被动回复窗口')
+      const mode = await sendText(chatId, single, 'reply')
+      return mode
+    }
+  }
+
+  /** 内联键盘：行宽按最宽按钮自适应（最多 5 列），最多 5 行；卡片指定列数时按它排。 */
+  function buildQqKeyboard(buttons: Array<{ label: string; token: string }>, columns?: number): Record<string, unknown> {
+    const items = buttons.slice(0, QQ_KEYBOARD_MAX_BUTTONS).map((button, index) => {
+      const label = [...button.label.trim()].slice(0, QQ_BUTTON_LABEL_MAX).join('') || `选项 ${index + 1}`
+      return {
+        id: `choice-${index}`,
+        render_data: { label, visited_label: label, style: index === 0 ? 1 : 0 },
+        action: {
+          // 1 = 回调按钮，点了会推 INTERACTION_CREATE；2 只会把 data 塞进输入框当文本发。
+          type: 1,
+          permission: { type: 2 },
+          data: button.token,
+          unsupport_tips: '你的 QQ 版本不支持按钮，请直接回复序号或文字',
+        },
+        // 同一分组里点一个，其余变灰，避免重复点击。
+        group_id: 'choice',
+      }
+    })
+    const perRow = qqKeyboardPerRow(items.map((item) => item.render_data.label), columns)
+    const rows: Array<{ buttons: typeof items }> = []
+    for (let index = 0; index < items.length; index += perRow) {
+      rows.push({ buttons: items.slice(index, index + perRow) })
+    }
+    return { content: { rows } }
+  }
+
+  async function sendChoices(message: ImMessage, text: string, buttons: Array<{ label: string; token: string }>, options?: { numberedChoicesIncluded?: boolean; columns?: number }): Promise<void> {
+    if (buttons.length === 0) return
+    // 排不下就交给上层整卡降级为文字，不能先截掉几个再发半份菜单。
+    if (buttons.length > qqKeyboardCapacity(buttons.map((button) => button.label), options?.columns)) throw new ChoiceSendError('rejected')
+    try {
+      // 卡片必须挂在这条命令自己的 msg_id 上：聊天里可能已经来了更新的消息。
+      await sendText(message.chatId, text, 'reply', { keyboard: buildQqKeyboard(buttons, options?.columns), passiveMessageId: message.messageId })
+    } catch (error) {
+      if (error instanceof ChoiceSendError) throw error
+      throw choiceSendError(error)
     }
   }
 
@@ -528,6 +928,14 @@ export function createQqChannel(config: QqChannelConfig, log: (line: string) => 
     id: 'qq',
     label: 'QQ',
     maxMessageLength: QQ_MARKDOWN_MAX_CODEPOINTS,
+    choiceLimits: {
+      maxButtons: QQ_KEYBOARD_MAX_BUTTONS,
+      maxTextLength: 1500,
+      maxButtonText: QQ_BUTTON_LABEL_MAX,
+      maxButtonTextFor: (columns) => (columns === 1 ? QQ_BUTTON_LABEL_WIDE : QQ_BUTTON_LABEL_MAX),
+      maxButtonsFor: (labels, columns) => qqKeyboardCapacity(labels, columns),
+    },
+    sendChoices,
     async start() {
       if (!stopped && (ws || reconnectTimer)) return
       lifecycle?.abort()
@@ -544,6 +952,8 @@ export function createQqChannel(config: QqChannelConfig, log: (line: string) => 
     },
     async stop() {
       stopped = true
+      // 未结算的按钮回调先兜底回执，别把转圈留在客户端上。
+      for (const chatId of [...interactions.keys()]) closeInteraction(chatId)
       lifecycle?.abort()
       lifecycle = undefined
       clearInterval(heartbeat)
@@ -577,12 +987,18 @@ export function createQqChannel(config: QqChannelConfig, log: (line: string) => 
       signal?.throwIfAborted()
       const seq = (target?.seq ?? 0) + 1
       if (target) target.seq = seq
+      // 文件消息同样占用这条入站消息的被动回复配额。
+      if (target?.lastMsgId) target.passiveReplies = (target.passiveReplies ?? 0) + 1
       await qqFetch(`${root}/messages`, { signal, method: 'POST', body: JSON.stringify({ msg_type: 7, media: { file_info: uploaded.file_info },
         msg_seq: seq, ...(target?.lastMsgId ? { msg_id: target.lastMsgId } : {}),
       }) })
     },
     async send(chatId, text) {
       await sendText(chatId, text)
+    },
+    // 非 IM 会话的动态：先主动推送，平台不允许时借最近一条入站消息的被动窗口。
+    async sendNotification(chatId, text) {
+      return sendNotification(chatId, text)
     },
     async beginReply(chatId): Promise<ReplyStream> {
       return {

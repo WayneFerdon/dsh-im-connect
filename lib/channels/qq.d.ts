@@ -23,6 +23,16 @@ interface QQMsgElement {
     }>;
     msg_elements?: QQMsgElement[];
 }
+/** 被动引用的 msg_id / event_id 已经过期或被用掉：换一条通路即可，不是内容问题。 */
+export declare function isQqInvalidReference(error: unknown): boolean;
+/**
+ * 平台是否明确拒绝「主动推送」。
+ *
+ * 只认官方错误码或措辞：普通 403 也可能只是机器人自身权限不足，超时和断网更
+ * 不代表没有主动消息权限。把它们当拒绝，会让通知在无关故障时白白降级到一条
+ * 大概率也已过期的被动回复上。
+ */
+export declare function isQqProactiveRejection(error: unknown): boolean;
 export declare function cleanQqText(text: string): string;
 /** 从 QQ 消息的 msg_elements 中提取引用内容，格式为 [引用 作者: 内容]。 */
 export declare function extractQqQuote(elements?: QQMsgElement[]): string;

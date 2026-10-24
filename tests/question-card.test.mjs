@@ -55,17 +55,18 @@ function fixture(t, platform = 'wecom') {
 
 const occurrences = (text, value) => text.split(value).length - 1
 
-const nativePlatforms = ['wecom', 'feishu', 'lark', 'dingtalk', 'telegram', 'discord', 'slack']
-for (const platform of nativePlatforms) test(`${platform} 提问选项只展示一次，描述保留且按钮仍返回真实选择`, async t => {
+const nativePlatforms = ['wecom', 'feishu', 'lark', 'dingtalk', 'telegram', 'discord', 'slack', 'qq']
+for (const platform of nativePlatforms) test(`${platform} 提问按钮自带序号，正文不再重复选项列表`, async t => {
   const f = fixture(t, platform)
   const pending = f.ask()
   await waitFor(() => f.cards.length === 1 && f.engine.questions.isReady(f.sessionId))
   const card = f.cards[0]
-  assert.equal(occurrences(card.text, '1. 简短说明'), 1)
-  assert.equal(occurrences(card.text, '2. 详细说明'), 1)
-  assert.match(card.text, /简短说明 — 仅概括要点/)
-  assert.match(card.text, /详细说明 — 展开关键细节/)
-  assert.deepEqual(card.buttons.map(button => button.label), ['简短说明', '详细说明'])
+  assert.match(card.text, /请选择说明类型/)
+  // 选项信息全部搬到按钮上：正文既不再编号，也不再重复描述。
+  assert.equal(occurrences(card.text, '1. 简短说明'), 0)
+  assert.equal(occurrences(card.text, '简短说明'), 0)
+  assert.doesNotMatch(card.text, /仅概括要点/)
+  assert.deepEqual(card.buttons.map(button => button.label), ['1 简短说明', '2 详细说明'])
   assert.equal(card.metadata.numberedChoicesIncluded, true)
   await f.answer({ actionToken: card.buttons[1].token })
   assert.deepEqual(await pending, { answers: [{ id: 'style', selected: ['详细说明'] }] })
@@ -91,7 +92,8 @@ for (const platform of nativePlatforms) for (const mode of ['rejected', 'capacit
   assert.deepEqual(await pending, { answers: [{ id: 'style', selected: ['详细说明'] }] })
 })
 
-for (const platform of ['weixin', 'qq']) test(`${platform} 保持原有文字提问和数字回答`, async t => {
+// QQ 已支持内联键盘；只剩没有按钮能力的微信走纯文字提问。
+for (const platform of ['weixin']) test(`${platform} 保持原有文字提问和数字回答`, async t => {
   const f = fixture(t, platform)
   const pending = f.ask()
   await waitFor(() => f.sent.length === 1 && f.engine.questions.isReady(f.sessionId))
@@ -102,31 +104,25 @@ for (const platform of ['weixin', 'qq']) test(`${platform} 保持原有文字提
   assert.deepEqual(await pending, { answers: [{ id: 'style', selected: ['简短说明'] }] })
 })
 
-for (const platform of nativePlatforms) test(`${platform} 多选刷新不重复列表，选中标记及提交按钮保持可用`, async t => {
+for (const platform of nativePlatforms) test(`${platform} 多选刷新只更新按钮，选中标记与提交按钮保持可用`, async t => {
   const f = fixture(t, platform)
   const pending = f.ask([{ id: 'style', question: '请选择说明类型', options, multiSelect: true }])
   await waitFor(() => f.cards.length === 1 && f.engine.questions.isReady(f.sessionId))
   assert.equal(f.cards[0].buttons.length, 2)
   await f.answer({ actionToken: f.cards.at(-1).buttons[0].token })
   let card = f.cards.at(-1)
-  assert.deepEqual(card.buttons.map(button => button.label), ['✓ 简短说明', '详细说明', '提交所选'])
-  assert.match(card.text, /1\. ✓ 简短说明 — 仅概括要点/)
-  assert.equal(occurrences(card.text, '简短说明'), 1)
-  assert.equal(occurrences(card.text, '2. 详细说明'), 1)
-  assert.equal(occurrences(card.text, '3. 提交所选'), 1)
-  assert.ok(card.text.indexOf('3. 提交所选') < card.text.indexOf('请回复选项序号'), '提交项应在回复说明之前')
+  assert.deepEqual(card.buttons.map(button => button.label), ['1 ✓ 简短说明', '2 详细说明', '3 提交所选'])
+  assert.match(card.text, /请选择说明类型/)
+  assert.equal(occurrences(card.text, '简短说明'), 0)
+  assert.equal(occurrences(card.text, '提交所选'), 0)
   await f.answer({ actionToken: card.buttons[0].token })
   card = f.cards.at(-1)
   assert.equal(card.buttons.length, 2, '取消最后一个已选项后移除提交按钮')
+  assert.deepEqual(card.buttons.map(button => button.label), ['1 简短说明', '2 详细说明'])
   assert.doesNotMatch(card.text, /提交所选/)
   await f.answer({ actionToken: card.buttons[1].token })
   card = f.cards.at(-1)
-  assert.deepEqual(card.buttons.map(button => button.label), ['简短说明', '✓ 详细说明', '提交所选'])
-  assert.equal(occurrences(card.text, '1. 简短说明'), 1)
-  assert.equal(occurrences(card.text, '2. ✓ 详细说明'), 1)
-  assert.match(card.text, /2\. ✓ 详细说明 — 展开关键细节/)
-  assert.equal(occurrences(card.text, '3. 提交所选'), 1)
-  assert.ok(card.text.indexOf('3. 提交所选') < card.text.indexOf('请回复选项序号'), '提交项应在回复说明之前')
+  assert.deepEqual(card.buttons.map(button => button.label), ['1 简短说明', '2 ✓ 详细说明', '3 提交所选'])
   await f.answer({ actionToken: card.buttons[2].token })
   assert.deepEqual(await pending, { answers: [{ id: 'style', selected: ['详细说明'] }] })
 })
@@ -141,7 +137,7 @@ test('开放问题保持文字回答，不生成空选项卡片', async t => {
   assert.deepEqual(await pending, { answers: [{ id: 'detail', selected: [], custom: '自定义内容' }] })
 })
 
-test('审批选项未预写入正文时仍自动编号，不受提问过滤影响', async t => {
+test('审批选项自动编号，按钮自带序号、不再在正文重复列表', async t => {
   const f = fixture(t)
   const result = await f.engine.deliverInteraction(f.channel, message.chatId, '请确认是否执行操作', undefined, {
     sessionId: f.sessionId, message,
@@ -149,8 +145,8 @@ test('审批选项未预写入正文时仍自动编号，不受提问过滤影�
   })
   assert.equal(result.status, 'delivered')
   assert.equal(f.cards.length, 1)
-  assert.equal(occurrences(f.cards[0].text, '1. 批准一次'), 1)
-  assert.equal(occurrences(f.cards[0].text, '2. 拒绝'), 1)
-  assert.deepEqual(f.cards[0].buttons.map(button => button.label), ['批准一次', '拒绝'])
+  assert.equal(occurrences(f.cards[0].text, '1. 批准一次'), 0)
+  assert.equal(occurrences(f.cards[0].text, '批准一次'), 0)
+  assert.deepEqual(f.cards[0].buttons.map(button => button.label), ['1 批准一次', '2 拒绝'])
 })
 

@@ -13,12 +13,20 @@
   [![License: Apache-2.0](https://img.shields.io/badge/License-Apache--2.0-blue.svg)](LICENSE)
   [![npm package](https://img.shields.io/npm/v/%40michengai%2Fdsh-im-connect.svg?label=npm%20package)](https://www.npmjs.com/package/@michengai/dsh-im-connect)
   [![npm downloads](https://img.shields.io/npm/dt/%40michengai%2Fdsh-im-connect.svg?label=npm%20downloads)](https://www.npmjs.com/package/@michengai/dsh-im-connect)
-  [![DSH Web Plugin](https://img.shields.io/badge/DSH%20Web-Plugin-0f766e.svg)](https://github.com/MichengAI/dsh-im-connect)
+  [![DSH Web Plugin](https://img.shields.io/badge/DSH%20Web-Plugin-0f766e.svg)](https://github.com/WayneFerdon/dsh-im-connect)
   [![Node.js 22 or later](https://img.shields.io/badge/Node.js-22%20or%20later-339933.svg?logo=node.js&logoColor=white)](https://nodejs.org/)
   [![Channels](https://img.shields.io/badge/channels-9-238636.svg)](#-supported-channels)
 </div>
 
 > DSH IM Connect is a community-maintained DeepSeek Harness (DSH) plugin, not an official DeepSeek AI product.
+>
+> This is the [`WayneFerdon/dsh-im-connect`](https://github.com/WayneFerdon/dsh-im-connect) fork.
+> Fork-specific behavior, configuration, and install notes: [FORK.md](FORK.md).
+> The npm badges above refer to the upstream package; this fork is not published to npm.
+
+> **This repository is a fork (v1.1.0)**: QQ gains proactive push, so sessions started outside IM push
+> actively and fall back to the passive reply window when the platform refuses. IM sessions keep their
+> existing passive replies. See [FORK.md](FORK.md) for changes, configuration, and limits.
 
 ## Features
 
@@ -362,7 +370,7 @@ Use this for debugging or unpublished changes. The cloned directory becomes the 
 $OutputEncoding = [System.Text.Encoding]::UTF8
 # Replace this with an existing projects directory.
 Set-Location "$HOME\Projects"
-git clone https://github.com/MichengAI/dsh-im-connect.git
+git clone https://github.com/WayneFerdon/dsh-im-connect.git
 Set-Location .\dsh-im-connect
 npm install
 npm test

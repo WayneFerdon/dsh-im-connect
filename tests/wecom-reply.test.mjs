@@ -4,7 +4,7 @@ import { WSClient } from '@wecom/aibot-node-sdk'
 import { WecomReplyBroker, createWecomChannel } from '../lib/channels/wecom.js'
 import { ChoiceStore } from '../lib/engine/choices.js'
 
-for (const allowNumber of [true, false]) test(`企微菜单每个选项只展示一次：allowNumber=${allowNumber}`, async t => {
+for (const allowNumber of [true, false]) test(`企微菜单选项只在正文出现一次：allowNumber=${allowNumber}`, async t => {
   t.after(() => mock.restoreAll())
   const calls = []
   mock.method(WSClient.prototype, 'connect', function () { this.emit('authenticated') })
@@ -18,7 +18,14 @@ for (const allowNumber of [true, false]) test(`企微菜单每个选项只展示
   assert.equal(await store.show(channel, { chatId: 'u', userId: 'u' }, '助手操作菜单 · 1/2', choices, undefined, () => true, undefined, allowNumber), '')
   assert.equal(calls.length, 2)
   const body = calls[0].markdown.content
-  for (const [i, choice] of choices.entries()) assert.equal(body.split(`${i + 1}. ${choice.label}`).length - 1, 1)
+  // 选项只走按钮，正文不再拼一份列表，避免出现两次同一个选择项。
+  // 只能用命令回复的导航卡片例外：企微会把按钮编号列表补进正文，否则用户看不到可执行项。
+  const expected = allowNumber ? 0 : 1
+  for (const [i, choice] of choices.entries()) {
+    assert.equal(body.split(choice.label).length - 1, expected)
+    if (!allowNumber) assert.equal(body.split(`${i + 1}. ${choice.label}`).length - 1, 1)
+  }
+  assert.match(body, /助手操作菜单 · 1\/2/)
   assert.deepEqual(calls[1].template_card.button_list.map(button => button.text), ['1', '2', '3', '4', '5', '6'])
 })
 
