@@ -1,6 +1,6 @@
 # Fork 说明：QQ 主动推送 + 被动推送
 
-本仓库是 [`MichengAI/dsh-im-connect`](https://github.com/MichengAI/dsh-im-connect) 的 fork（基线 v1.0.17），
+本仓库是 [`MichengAI/dsh-im-connect`](https://github.com/MichengAI/dsh-im-connect) 的 fork（基线 v1.0.18），
 fork 地址：[`WayneFerdon/dsh-im-connect`](https://github.com/WayneFerdon/dsh-im-connect)。
 fork 只做一件事：**让 QQ 渠道像 `dsh-plugin-tlnotify` 那样同时具备主动推送与被动推送，并把两者按会话来源分工。**
 
@@ -306,6 +306,20 @@ QQ 的主动消息需要机器人拿到权限，且用户在客户端里允许�
 | `COVERAGE.md` | 与 tlnotify README 的逐条对照（覆盖 / 部分 / 未覆盖） |
 
 IM 会话的投递路径、交付记录、`/delivery` 补发、话题命名等逻辑一行未改。
+
+### 5.1 上游同步
+
+上游每个 release 用 `git fetch upstream && git merge upstream/main` 合入。冲突集中在
+`package.json`（版本与包名）与 `lib/*.map`（随仓库提交的构建产物）：前者保留 fork 自己的，
+后者一律取本地版，随后 `npm run build` 会重新生成，不会留下不一致。
+
+| 上游版本 | 合入到 | 内容 |
+| --- | --- | --- |
+| v1.0.18 | v1.10.4 | 区分 `max-tokens` 与用户取消：进度卡片不再一律显示 🚫已取消（有内容未全部送达时才 ❌处理失败，否则 ✅已结束），收口文案改为「本次处理已达到输出长度上限…可发送「继续」接续生成。」；`assets/icon.svg` 作为插件图标 |
+
+`max-tokens` 这个修法与本 fork 的 v1.9.0 兜底是**互补的两条出口**，同一轮只会走一条：
+这一轮有 IM 进度卡片时由上游收口文案负责（卡片存在 → 兜底不介入）；没有卡片时
+（例如从网页发起、会话却绑着 IM）由 fork 的兜底补一条 `[达到上限]`。
 
 ## 6. 安装与升级
 

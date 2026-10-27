@@ -1640,7 +1640,9 @@ export class ImEngine {
       const text = ({
         empty: replyText('本次处理已结束，未返回可投递的结果。可补充要求后继续。'),
         error: replyText('本次处理失败，已返回的内容保留。请查看会话状态，或补充要求后重试。'),
-        cancelled: replyText('本次处理已停止，已返回的内容保留。可直接发消息继续。'),
+        cancelled: result.reasonKind === 'max-tokens'
+          ? replyText('本次处理已达到输出长度上限，已返回的内容保留。可发送「继续」接续生成。')
+          : replyText('本次处理已停止，已返回的内容保留。可直接发消息继续。'),
         'delivery-failed': replyText('本次处理已结束，但部分回复或文件未能发送。查看交付记录：/delivery；完整结果和文件请在网页查看，不会自动重复执行任务。'),
       })[status]
       if (!valid()) return
