@@ -39,7 +39,8 @@ export interface NotifyWiring {
     minIntervalMs?: number;
     settleMs?: number;
     bodyChars?: number;
-    includeSubagent?: boolean;
+    /** 子 Agent 是否也推；给函数时每次判定都重读，支持 `/notify subagent on|off` 即时生效。 */
+    includeSubagent?: boolean | (() => boolean);
     /** 详细模式名单文件；缺省只在进程内生效。 */
     detailFile?: string;
     /** 账号级默认：所有会话按详细渲染。 */
@@ -96,6 +97,8 @@ export declare class ImEngine {
     private readonly topicWrites;
     private readonly notifier?;
     private readonly notifyControl?;
+    /** 子 Agent 监听开关；给函数时每次判定都重读，`/notify subagent on` 改完立即生效。 */
+    private readonly notifyIncludeSubagent?;
     /**
      * @param sendRetryDelaysMs 分片发送退避表；测试可传 `[0]` 关闭等待。
      * @param topicTitleFile 话题名状态文件；缺省只在进程内去重。
@@ -128,10 +131,12 @@ export declare class ImEngine {
     private recoverDeliveries;
     private deliveryCommand;
     /**
-     * `/notify`：查看或调整「非 IM 会话动态」的推送目标。
+     * `/notify`：查看或调整「非 IM 会话动态」的推送目标与监听范围。
      *
      * 默认目标是机器人主人；`/notify here` 把当前聊天显式设为目标，是因为群聊
      * 和私聊的 openid 不同，用户不该被迫去猜自己的 openid。
+     * `subagent` 是监听范围开关（tlnotify 的 `includeSubagent`）：子 Agent 一多会
+     * 刷屏，默认只听主会话，想要时再打开。
      */
     private notifyCommand;
     /**
@@ -145,6 +150,10 @@ export declare class ImEngine {
     private takeMergedMessages;
     private inject;
     private cancelInputs;
+    /** 子 Agent 是否也推：与 `observe` 里的过滤同一个开关，等待类通知也照它。 */
+    private watchSubagent;
+    /** 请求是否来自子 Agent 的会话。 */
+    private isSubagentRequest;
     /** 宿主会话对象上可能带标题；拿不到就让通知退回会话短 ID。 */
     private sessionTitleOf;
     private approvalVerdict;

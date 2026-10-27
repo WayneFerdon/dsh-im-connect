@@ -270,7 +270,8 @@ export class ChannelManager {
   private readonly notifyMinIntervalMs: number
   private readonly notifySettleMs: number
   private readonly notifyBodyChars: number
-  private readonly notifySubagent: boolean
+  /** 插件配置里的子 Agent 监听：账号没显式选过时的默认值。 */
+  private readonly notifySubagentDefault: boolean
   private readonly notifyDefaultDetailed: boolean
   private readonly notifyHistoryTurns: number
   private store: Persisted = { channels: {}, allowlist: {}, pending: {} }
@@ -294,6 +295,7 @@ export class ChannelManager {
     notifyMinIntervalMs?: number
     notifySettleMs?: number
     notifyBodyChars?: number
+    /** 子 Agent 监听的账号级默认值；`/notify subagent on|off` 可以覆盖它。 */
     notifySubagent?: boolean
     /** 账号级默认：所有会话都按详细渲染（`notifyVerbosity: detail`）。 */
     notifyDefaultDetailed?: boolean
@@ -308,7 +310,7 @@ export class ChannelManager {
     this.notifyMinIntervalMs = Math.max(0, options.notifyMinIntervalMs ?? 5_000)
     this.notifySettleMs = Math.max(0, options.notifySettleMs ?? 1_200)
     this.notifyBodyChars = Math.max(50, options.notifyBodyChars ?? 600)
-    this.notifySubagent = options.notifySubagent === true
+    this.notifySubagentDefault = options.notifySubagent === true
     this.notifyDefaultDetailed = options.notifyDefaultDetailed === true
     this.notifyHistoryTurns = Math.max(0, Math.floor(options.notifyHistoryTurns ?? 3))
     this.file = join(options.stateDir, 'channels.json')
@@ -338,7 +340,7 @@ export class ChannelManager {
       minIntervalMs: this.notifyMinIntervalMs,
       settleMs: this.notifySettleMs,
       bodyChars: this.notifyBodyChars,
-      includeSubagent: this.notifySubagent,
+      includeSubagent: () => this.includeSubagent(),
       detailFile: join(options.stateDir, 'notify-detail.json'),
       defaultDetailed: this.notifyDefaultDetailed,
       historyTurns: this.notifyHistoryTurns,
@@ -476,6 +478,12 @@ export class ChannelManager {
    * 只有「运行中 + 渠道实现了通知投递 + 解析得出目标 + 没被 /notify off 关掉」
    * 的账号参与；多账号时取第一个，避免同一条动态在几个机器人之间重复推送。
    */
+  /** 指定账号的原始记录；`/notify` 的读写都按「当前账号」走，不跟着第一个账号跑。 */
+  private accountEntry(channelId: string): [string, ChannelState] | undefined {
+    const state = this.store.channels[channelId]
+    return state ? [channelId, state] : undefined
+  }
+
   private notifyAccount(): [string, ChannelState] | undefined {
     for (const [accountId, state] of Object.entries(this.store.channels)) {
       if (!state || state.config?.notifyEnabled === '0') continue
@@ -514,18 +522,33 @@ export class ChannelManager {
     return undefined
   }
 
-  private notifyStatus(channelId: string): { supported: boolean; enabled: boolean; target?: NotifyTarget } {
+  private notifyStatus(channelId: string): { supported: boolean; enabled: boolean; includeSubagent: boolean; target?: NotifyTarget } {
     const state = this.store.channels[channelId]
-    if (!state) return { supported: false, enabled: false }
+    if (!state) return { supported: false, enabled: false, includeSubagent: false }
     const chat = this.resolveNotifyChat(channelId, state)
     return {
       supported: this.notifyNonIm && typeof this.running.get(channelId)?.sendNotification === 'function',
       enabled: state.config?.notifyEnabled !== '0',
+      includeSubagent: this.includeSubagent(channelId),
       ...(chat ? { target: { channelId, chatId: chat.chatId, kind: chat.kind } } : {}),
     }
   }
 
-  private setNotify(channelId: string, patch: { chatId?: string; kind?: 'dm' | 'group'; enabled?: boolean; reset?: boolean }): { ok: boolean; error?: string } {
+  /**
+   * 子 Agent 是否也监听：账号显式选过就用它，否则用插件配置（`notifySubagent`，默认否）。
+   *
+   * 与 tlnotify 的 `events.includeSubagent` 同一开关，只是落在这个账号的配置里——
+   * 一次任务可能有十几个子 Agent，默认只听主会话。
+   */
+  private includeSubagent(channelId?: string): boolean {
+    const entry = channelId !== undefined ? this.accountEntry(channelId) : this.notifyAccount()
+    const raw = entry?.[1].config?.notifySubagent?.trim().toLowerCase()
+    if (raw === '1' || raw === 'on' || raw === 'true') return true
+    if (raw === '0' || raw === 'off' || raw === 'false') return false
+    return this.notifySubagentDefault
+  }
+
+  private setNotify(channelId: string, patch: { chatId?: string; kind?: 'dm' | 'group'; enabled?: boolean; subagent?: boolean; reset?: boolean }): { ok: boolean; error?: string } {
     const state = this.store.channels[channelId]
     if (!state) return { ok: false, error: replyText('账号不存在') }
     const previous = state.config
@@ -533,6 +556,7 @@ export class ChannelManager {
     if (patch.reset) {
       delete config.notifyChatId
       delete config.notifyEnabled
+      delete config.notifySubagent
     }
     if (patch.chatId !== undefined) {
       const chatId = patch.chatId.trim()
@@ -540,6 +564,7 @@ export class ChannelManager {
       else config.notifyChatId = patch.kind === 'group' && !chatId.startsWith('g:') ? `g:${chatId}` : chatId
     }
     if (patch.enabled !== undefined) config.notifyEnabled = patch.enabled ? '1' : '0'
+    if (patch.subagent !== undefined) config.notifySubagent = patch.subagent ? '1' : '0'
     state.config = config
     try {
       this.flush()

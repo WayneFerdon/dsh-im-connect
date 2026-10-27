@@ -56,7 +56,7 @@ export const chatControlHelp = () => [
   replyText('/steer 补充要求 — 提交补充指令'),
   replyText('/queue — 查看队列和操作方法'),
   replyText('/delivery — 查看交付记录和补发方法'),
-  replyText('/notify — 查看或设置网页会话的推送目标（子命令：here / on / off / reset）'),
+  replyText('/notify — 查看或设置网页会话的推送目标（子命令：here / on / off / reset / subagent）'),
   replyText('/detail [on|off] [短id] — 网页会话通知的详细模式（带提问、最近几轮与工具明细）'),
   replyText('/unbind [序号|ID|all] — 解除本聊天对旧会话的登记，不再推送其输出'),
   replyText('/mute 序号或ID — 静音指定会话的推送；/unmute 恢复'),

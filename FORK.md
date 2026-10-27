@@ -137,7 +137,18 @@ QQ 的主动消息需要机器人拿到权限，且用户在客户端里允许�
   下一轮吃掉。tlnotify 对所有结束类都走门控；这里对「出事了」的几类放宽。
 - **去重与限流**。同一 `会话:回合:结论` 只推一次（事件重放不会重复）；单会话 5 秒冷却、全局 60 秒
   12 条，批量跑任务不会把手机刷成瀑布。
-- **子 Agent 默认不推**。一次任务里可能有十几个子 Agent，用户关心的是主会话；`notifySubagent: true` 可打开。
+- **子 Agent 默认不监听（开关见「聊天命令」，v1.10.2）**。一次任务里可能有十几个子 Agent，用户关心的
+  是主会话；插件配置 `notifySubagent: true` 可以把账号级默认改成「监听」，也可以随时用
+  `/notify subagent on|off` 单独改（写在账号配置里，优先级高于插件配置，立即生效、不用重载）。
+  关着时子 Agent 的**回合收口、`[等待审批]`、`[等待回答]` 三类都不推**，并在日志里按会话各留
+  一行 `[notify] 忽略子 Agent 会话 …`（十几个子 Agent、每个几十条事件，逐条记会刷满日志）。
+- **子任务数量（v1.10.3）**。子 Agent 默认不单独通知，但主会话的通知会报出「还有几个在跑」，
+  否则「这一轮收口」会被误读成「整个任务结束」。收口通知的元信息行、等待类通知（审批 / 回答 /
+  计划）各带一行 `子任务 N 个进行中`，N 为 0 时不显示。计数只按事件记账：`turn/start` 起算
+  （其余事件当心跳刷新时间），`turn/end` 摘掉，30 分钟没有动静也摘掉——这一条只兜住宿主异常
+  退出与事件丢失，宁可少报也不要把死掉的子任务永远挂在计数里。优先只数同一个项目（cwd）下的
+  子任务，避免并行跑两个项目时串数；所有子任务都拿不到 cwd 时才退回全局。开着
+  `/notify subagent on` 时，子 Agent 自己的收口通知报的是**剩下的其他**子任务（不自报）。
 - **尊重 `/unbind` 与 `/mute`**。解除绑定过的会话保留历史，但不再推送。
 - **单片发送**。通知先截到 2000 码点以内，保证「整条重发」不会出现前半段已发出、后半段重来的重复。
 
@@ -235,6 +246,7 @@ QQ 的主动消息需要机器人拿到权限，且用户在客户端里允许�
       "config": {
         "notifyChatId": "g:0123456789ABCDEF", // 可选；g: 前缀表示群聊，缺省推给机器人主人
         "notifyEnabled": "1",                 // "0" 关闭该账号的推送
+        "notifySubagent": "0",                // "1" 连子 Agent 一起监听；不写则用插件配置
         "notifyEvents": "end,error,abort,max-tokens,pending" // 可选；空串表示一项都不发
       }
     }
@@ -258,7 +270,7 @@ QQ 的主动消息需要机器人拿到权限，且用户在客户端里允许�
     notifyIntervalSecs: 5    # 单会话冷却，默认 5
     notifySettleSecs: 1.2    # 收口静默期，默认 1.2；0 = 立刻发
     notifyBodyChars: 600     # 精简摘要上限，默认 600（下限 50）
-    notifySubagent: false    # 子 Agent 是否也推，默认否
+    notifySubagent: false    # 子 Agent 是否也推，默认否；账号级可由 /notify subagent on 覆盖
     notifyVerbosity: brief   # brief（默认）/ detail：所有会话按详细渲染
     notifyHistoryTurns: 3    # 详细模式带最近几轮，默认 3；0 关闭
 ```
@@ -270,7 +282,8 @@ QQ 的主动消息需要机器人拿到权限，且用户在客户端里允许�
 | `/notify` | 查看当前状态：开关、目标、最近一次走通的通路、最近失败原因 |
 | `/notify here` | 把当前聊天设为推送目标（群聊/私聊的 id 不同，不必手抄） |
 | `/notify off` / `on` | 关闭 / 开启该账号的推送 |
-| `/notify reset` | 清除显式目标与开关，回到默认（机器人主人） |
+| `/notify subagent on` / `off` | 是否连子 Agent 一起监听；不带参数只看状态（默认不监听） |
+| `/notify reset` | 清除显式目标、开关与子 Agent 选择，回到默认（机器人主人 + 插件配置） |
 | `/detail` | 查看账号默认与处于详细模式的会话 |
 | `/detail on <短id>` / `/detail off <短id>` | 按会话升级 / 恢复精简；不带 id 时用当前聊天绑定的会话 |
 | `/brief [短id]` | 等同于 `/detail off` |
@@ -287,7 +300,7 @@ QQ 的主动消息需要机器人拿到权限，且用户在客户端里允许�
 | `src/manager.ts` | 推送目标解析、账号级配置读写、通知器接线 |
 | `src/index.ts` | `notifyNonIm` / `notifyIntervalSecs` / `notifySettleSecs` / `notifyBodyChars` / `notifySubagent` / `notifyVerbosity` / `notifyHistoryTurns` 插件配置 |
 | `src/engine/command-messages.ts`、`chat-commands.ts` | 新增文案的中英对照与 `/help` 说明 |
-| `tests/session-notify.test.mjs`、`tests/qq-notify.test.mjs` | 新增 35 个用例 |
+| `tests/session-notify.test.mjs`、`tests/qq-notify.test.mjs` | 新增 41 个用例（含子 Agent 监听开关、等待类通知的过滤与子任务计数，+11） |
 | `tests/detail-mode.test.mjs` | 详细模式名单、渲染、历史采集与 `/detail` 命令，11 个用例 |
 | `tests/qq-choices.test.mjs` | 内联键盘载荷、单聊/群聊回调、回执与 `event_id` 回复，6 个用例 |
 | `COVERAGE.md` | 与 tlnotify README 的逐条对照（覆盖 / 部分 / 未覆盖） |

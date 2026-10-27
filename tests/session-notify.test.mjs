@@ -276,6 +276,7 @@ test('/notify 展示目标与实际走通的通路，并只改当前账号配置
   const store = new SessionMapStore(join(dir, 'sessions.json'))
   const calls = []
   let enabled = true
+  let subagent = false
   const target = { channelId: 'qq_1', chatId: 'owner-1', kind: 'dm' }
   const ctx = { on() { return () => {} }, get: () => undefined }
   const engine = new ImEngine(
@@ -285,8 +286,12 @@ test('/notify 展示目标与实际走通的通路，并只改当前账号配置
     {
       resolveTarget: () => ({ target, channel: channel([]) }),
       control: {
-        status: () => ({ supported: true, enabled, target }),
-        set: (channelId, patch) => { calls.push([channelId, patch]); return { ok: true } },
+        status: () => ({ supported: true, enabled, includeSubagent: subagent, target }),
+        set: (channelId, patch) => {
+          calls.push([channelId, patch])
+          if (patch.subagent !== undefined) subagent = patch.subagent
+          return { ok: true }
+        },
       },
     },
   )
@@ -296,6 +301,7 @@ test('/notify 展示目标与实际走通的通路，并只改当前账号配置
   const shown = engine.notifyCommand(channelStub, { chatId: 'owner-1', kind: 'dm', text: '/notify' })
   assert.match(shown, /推送状态：已开启/)
   assert.match(shown, /推送目标：单聊 owner-1/)
+  assert.match(shown, /子 Agent：不监听/)
   assert.match(shown, /用法：\/notify/)
 
   const here = engine.notifyCommand(channelStub, { chatId: 'g:group-9', kind: 'group', text: '/notify here' })
@@ -306,6 +312,46 @@ test('/notify 展示目标与实际走通的通路，并只改当前账号配置
   engine.notifyCommand(channelStub, { chatId: 'owner-1', kind: 'dm', text: '/notify off' })
   assert.deepEqual(calls.at(-1), ['qq_1', { enabled: false }])
   assert.match(engine.notifyCommand(channelStub, { chatId: 'owner-1', kind: 'dm', text: '/notify' }), /推送状态：已关闭/)
+})
+
+test('/notify subagent：监听范围开关，只改当前账号配置', async (t) => {
+  const dir = mkdtempSync(join(tmpdir(), 'im-notify-subagent-'))
+  t.after(() => rmSync(dir, { recursive: true, force: true }))
+  const store = new SessionMapStore(join(dir, 'sessions.json'))
+  const calls = []
+  let includeSubagent = false
+  const target = { channelId: 'qq_1', chatId: 'owner-1', kind: 'dm' }
+  const ctx = { on() { return () => {} }, get: () => undefined }
+  const engine = new ImEngine(
+    ctx, store, new SeenStore(join(dir, 'seen.json')),
+    { cwd: dir, provider: 'p', model: 'm', agentPreset: '', mergeTimeoutSecs: 1, permissionPreset: '' },
+    () => {}, undefined, undefined, undefined, undefined, undefined, [0], undefined,
+    {
+      resolveTarget: () => ({ target, channel: channel([]) }),
+      control: {
+        status: () => ({ supported: true, enabled: true, includeSubagent, target }),
+        set: (channelId, patch) => { calls.push([channelId, patch]); return { ok: true } },
+      },
+    },
+  )
+  t.after(() => engine.dispose())
+  const channelStub = channel([])
+  const text = body => engine.notifyCommand(channelStub, { chatId: 'owner-1', kind: 'dm', text: body })
+
+  // 不带参数＝只看当前状态，不改配置。
+  assert.match(text('/notify subagent'), /子 Agent 当前：不监听/)
+  assert.equal(calls.length, 0, '不带 on/off 时不写配置')
+
+  assert.match(text('/notify subagent on'), /已监听子 Agent/)
+  assert.deepEqual(calls.at(-1), ['qq_1', { subagent: true }])
+  includeSubagent = true
+  assert.match(text('/notify'), /子 Agent：已监听/)
+
+  // 关掉：配置里留 '0'，而不是删掉——显式关与「没选过」是两件事。
+  assert.match(text('/notify subagent off'), /已停止监听子 Agent/)
+  assert.deepEqual(calls.at(-1), ['qq_1', { subagent: false }])
+  includeSubagent = false
+  assert.match(text('/notify'), /子 Agent：不监听/)
 })
 
 test('/notify 在渠道不支持时直接说明，不假装可配置', async (t) => {
@@ -374,6 +420,80 @@ test('子 Agent 的回合默认不推，开了开关才推', async () => {
   for (const item of events) on.notifier.observe({ ...item.session, origin: 'subagent' }, item.event)
   await flush()
   assert.equal(on.sent.length, 1)
+})
+
+test('主会话收口时报出还有几个子任务在跑（子 Agent 默认不单独通知）', async () => {
+  const { notifier: instance, sent } = notifier()
+  const main = { id: 'session-main-1', title: '重构缓存', header: { cwd: '/work/app' } }
+  const sub = { id: 'session-sub-1', origin: 'subagent', header: { cwd: '/work/app' } }
+  instance.observe(sub, { type: 'turn/start', data: { turn: 1 } })
+  instance.observe(main, { type: 'turn/start', data: { turn: 1 } })
+  instance.observe(main, { type: 'turn/end', data: { turn: 1, reason: { kind: 'completed' } } })
+  await flush()
+  assert.equal(sent.length, 1, '子 Agent 自己不推通知')
+  assert.match(sent[0].text, /子任务 1 个进行中/, '主会话这一轮结束不等于全部结束')
+})
+
+test('子任务收口后就不再计入', async () => {
+  const { notifier: instance, sent } = notifier()
+  const main = { id: 'session-main-2' }
+  const sub = { id: 'session-sub-2', origin: 'subagent' }
+  instance.observe(sub, { type: 'turn/start', data: { turn: 1 } })
+  instance.observe(sub, { type: 'turn/end', data: { turn: 1, reason: { kind: 'completed' } } })
+  instance.observe(main, { type: 'turn/start', data: { turn: 1 } })
+  instance.observe(main, { type: 'turn/end', data: { turn: 1, reason: { kind: 'completed' } } })
+  await flush()
+  assert.equal(sent.length, 1)
+  assert.doesNotMatch(sent[0].text, /子任务/)
+})
+
+test('子任务按项目归口：别的项目的并行子任务不算到这个任务头上', async () => {
+  const { notifier: instance, sent } = notifier()
+  const main = { id: 'session-main-3', header: { cwd: '/work/app' } }
+  const other = { id: 'session-sub-3', origin: 'subagent', header: { cwd: '/work/other' } }
+  instance.observe(other, { type: 'turn/start', data: { turn: 1 } })
+  instance.observe(main, { type: 'turn/start', data: { turn: 1 } })
+  instance.observe(main, { type: 'turn/end', data: { turn: 1, reason: { kind: 'completed' } } })
+  await flush()
+  assert.equal(sent.length, 1)
+  assert.doesNotMatch(sent[0].text, /子任务/, '并行跑两个项目时不应串数')
+})
+
+test('等待审批的通知也报出子任务数量', async () => {
+  const { notifier: instance, sent } = notifier()
+  const main = { id: 'session-main-4' }
+  const sub = { id: 'session-sub-4', origin: 'subagent' }
+  instance.observe(sub, { type: 'turn/start', data: { turn: 1 } })
+  instance.observe(main, { type: 'turn/start', data: { turn: 1 } })
+  await instance.pending('session-main-4', 'approval', { tool: 'bash', reason: '需要提权' })
+  await flush()
+  assert.ok(sent.some(item => /子任务 1 个进行中/.test(item.text)), '等待期间子任务仍在跑')
+})
+
+test('开了子 Agent 监听：子任务收口时报的是剩下的其他子任务', async () => {
+  const { notifier: instance, sent } = notifier({ includeSubagent: true })
+  const first = { id: 'session-sub-a', origin: 'subagent' }
+  const second = { id: 'session-sub-b', origin: 'subagent' }
+  instance.observe(first, { type: 'turn/start', data: { turn: 1 } })
+  instance.observe(second, { type: 'turn/start', data: { turn: 1 } })
+  instance.observe(first, { type: 'turn/end', data: { turn: 1, reason: { kind: 'completed' } } })
+  await flush()
+  assert.equal(sent.length, 1)
+  assert.match(sent[0].text, /子任务 1 个进行中/, '不该把自己数进去')
+})
+
+test('子任务长期没有动静就不再计入', async () => {
+  let clock = 1_000_000
+  const { notifier: instance, sent } = notifier({ now: () => clock })
+  const main = { id: 'session-main-6' }
+  const sub = { id: 'session-sub-6', origin: 'subagent' }
+  instance.observe(sub, { type: 'turn/start', data: { turn: 1 } })
+  clock += 31 * 60_000
+  instance.observe(main, { type: 'turn/start', data: { turn: 1 } })
+  instance.observe(main, { type: 'turn/end', data: { turn: 1, reason: { kind: 'completed' } } })
+  await flush()
+  assert.equal(sent.length, 1)
+  assert.doesNotMatch(sent[0].text, /子任务/, '事件丢失后只靠空闲时间兜底，宁可少报')
 })
 
 test('标题带项目目录名，和 tlnotify 的三段式同一个用途', async () => {
@@ -465,6 +585,37 @@ test('被丢掉的回合结束不再无声：未知原因 / 非用户中止 / �
   off.notifier.observe({ id: 'session-dddd4444' }, { type: 'turn/end', data: { turn: 1, reason: { kind: 'blocked' } } })
   assert.equal(off.sent.length, 0)
   assert.match(seen[0], /notifyEvents 未开启/)
+})
+
+test('子 Agent 默认不监听：跳过时留一行日志，且不刷屏', async (t) => {
+  const seen = []
+  const { notifier: instance, sent } = notifier({ log: line => seen.push(line) })
+  for (const item of turn('session-sub1111', 1, { text: '子 Agent 的产出' })) {
+    instance.observe({ ...item.session, origin: 'subagent' }, item.event)
+  }
+  await flush()
+  assert.equal(sent.length, 0, '默认只听主会话')
+  assert.match(seen[0], /忽略子 Agent 会话 session-sub1111/)
+  assert.equal(seen.filter(line => line.includes('忽略子 Agent')).length, 1, '同一个会话只记一次')
+
+  // 主会话照常推送，不受这个开关影响。
+  const main = notifier()
+  await play(main.notifier, turn('session-main2222', 1))
+  assert.equal(main.sent.length, 1)
+})
+
+test('子 Agent 监听是运行时开关：打开后同一子 Agent 也会推', async (t) => {
+  let watch = false
+  const { notifier: instance, sent } = notifier({ includeSubagent: () => watch })
+  assert.equal(instance.subagentEnabled, false)
+  await play(instance, turn('session-sub3333', 1).map(item => ({ session: { ...item.session, origin: 'subagent' }, event: item.event })))
+  assert.equal(sent.length, 0, '开关关着时跳过')
+
+  watch = true
+  assert.equal(instance.subagentEnabled, true)
+  await play(instance, turn('session-sub4444', 1).map(item => ({ session: { ...item.session, origin: 'subagent' }, event: item.event })))
+  assert.equal(sent.length, 1, '打开后子 Agent 的收口通知照常推送')
+  assert.match(sent[0].text, /\[完成\]/)
 })
 
 test('运行失败（error）确实会推一条 [失败] 通知', async () => {
@@ -602,6 +753,82 @@ test('推送聊天另有绑定时，审批卡片仍按卡片登记的会话结�
   await flush()
   assert.ok(replies.some(text => text.includes('已批准')), '点完给出回执')
   assert.ok(!replies.some(text => text.includes('失效')), '不能因为聊天另有绑定就把点击判成卡片失效')
+})
+
+test('子 Agent 监听关着时，等待审批与提问也一并忽略；打开后照常推送', async (t) => {
+  const dir = mkdtempSync(join(tmpdir(), 'im-notify-subagent-pending-'))
+  t.after(() => rmSync(dir, { recursive: true, force: true }))
+  const store = new SessionMapStore(join(dir, 'sessions.json'))
+  const pushed = []
+  const cards = []
+  const replies = []
+  let inbound
+  let watch = false
+  const handlers = {}
+  const ctx = { on(name, fn) { handlers[name] = fn; return () => {} }, get: () => undefined }
+  const notifyChannel = {
+    id: 'qq_1', label: 'QQ', maxMessageLength: 2000,
+    start() {}, stop() {}, status: () => '已连接',
+    setMessageHandler(handler) { inbound = handler },
+    async send(chatId, text) { replies.push(text) },
+    async sendNotification(chatId, text) { pushed.push({ chatId, text }); return 'active' },
+    async sendChoices(message, text, buttons) { cards.push({ chatId: message.chatId, text, buttons }); return { close: async () => {} } },
+  }
+  const engine = new ImEngine(
+    ctx, store, new SeenStore(join(dir, 'seen.json')),
+    { cwd: dir, provider: 'p', model: 'm', agentPreset: '', mergeTimeoutSecs: 1, permissionPreset: '' },
+    () => {}, undefined, undefined, undefined, undefined, undefined, [0], undefined,
+    {
+      resolveTarget: () => ({ target: { channelId: 'qq_1', chatId: 'owner-1', kind: 'dm' }, channel: notifyChannel }),
+      settleMs: 0,
+      includeSubagent: () => watch,
+    },
+  )
+  t.after(() => engine.dispose())
+  engine.register(notifyChannel)
+  engine.addAllowed('qq_1', 'owner-1')
+  const subagent = id => ({ session: { id, origin: 'subagent' } })
+
+  // 关着时：等待审批原样交回宿主，不推卡片也不推文字。
+  const verdict = handlers['approval/request'](
+    { agent: subagent('session-sub-1'), toolName: 'bash', callId: 'call-sub', reason: '需要提权' },
+    () => Promise.resolve('allowed-once'),
+  )
+  assert.equal(await verdict, 'allowed-once', '子 Agent 的等待交回网页决定')
+  await flush()
+  assert.equal(cards.length, 0)
+  assert.equal(pushed.length, 0)
+
+  // 提问同理。
+  await handlers['user-questions/request'](
+    { agent: subagent('session-sub-2'), questions: [{ question: '选哪个？', options: [{ label: 'A' }] }] },
+    async () => ({ answers: [] }),
+  )
+  await flush()
+  assert.equal(pushed.length, 0, '子 Agent 的提问也不推')
+
+  // 打开开关：两边都恢复正常。
+  watch = true
+  const allowed = handlers['approval/request'](
+    { agent: subagent('session-sub-3'), toolName: 'bash', callId: 'call-sub-2', reason: '需要提权' },
+    () => new Promise(() => {}),
+  )
+  await flush()
+  assert.equal(cards.length, 1, '打开后子 Agent 的审批也挂按钮')
+  const allow = cards[0].buttons[0].token
+  inbound({ chatId: 'owner-1', userId: 'owner-1', kind: 'dm', text: '', messageId: 'tap-sub', actionToken: allow })
+  assert.equal(await allowed, 'allowed-once')
+  await flush()
+  assert.ok(replies.some(text => text.includes('已批准')))
+
+  // 提问同样恢复：开关不只是管审批。
+  await handlers['user-questions/request'](
+    { agent: subagent('session-sub-4'), questions: [{ question: '选哪个？', options: [{ label: 'A' }] }] },
+    async () => ({ answers: [] }),
+  )
+  await flush()
+  assert.equal(pushed.length, 1, '打开后子 Agent 的提问也会推送')
+  assert.match(pushed[0].text, /选哪个/)
 })
 
 test('群聊推送目标不挂审批按钮：拿不到点击者，退回纯文字提醒', async (t) => {

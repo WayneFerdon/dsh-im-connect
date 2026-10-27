@@ -75,6 +75,8 @@ interface AgentLike {
   id?: string
   session?: {
     id?: string
+    /** `subagent` 表示这是子 Agent 的会话；决定它是否参与「子 Agent 监听」开关。 */
+    origin?: string
     events?: readonly { type?: string; data?: Record<string, unknown> }[]
   }
 }
@@ -176,7 +178,8 @@ export interface NotifyWiring {
   minIntervalMs?: number
   settleMs?: number
   bodyChars?: number
-  includeSubagent?: boolean
+  /** 子 Agent 是否也推；给函数时每次判定都重读，支持 `/notify subagent on|off` 即时生效。 */
+  includeSubagent?: boolean | (() => boolean)
   /** 详细模式名单文件；缺省只在进程内生效。 */
   detailFile?: string
   /** 账号级默认：所有会话按详细渲染。 */
@@ -229,6 +232,8 @@ export class ImEngine {
   private readonly topicWrites = new KeyedSerialQueue()
   private readonly notifier?: SessionNotifier
   private readonly notifyControl?: NotifyControl
+  /** 子 Agent 监听开关；给函数时每次判定都重读，`/notify subagent on` 改完立即生效。 */
+  private readonly notifyIncludeSubagent?: boolean | (() => boolean)
 
   /**
    * @param sendRetryDelaysMs 分片发送退避表；测试可传 `[0]` 关闭等待。
@@ -251,6 +256,7 @@ export class ImEngine {
   ) {
     this.topicTitles = new TopicTitleStore(topicTitleFile)
     this.notifyControl = notify?.control
+    this.notifyIncludeSubagent = notify?.includeSubagent
     if (notify) {
       this.notifier = new SessionNotifier({
         resolveTarget: () => notify.resolveTarget(),
@@ -693,10 +699,12 @@ export class ImEngine {
   }
 
   /**
-   * `/notify`：查看或调整「非 IM 会话动态」的推送目标。
+   * `/notify`：查看或调整「非 IM 会话动态」的推送目标与监听范围。
    *
    * 默认目标是机器人主人；`/notify here` 把当前聊天显式设为目标，是因为群聊
    * 和私聊的 openid 不同，用户不该被迫去猜自己的 openid。
+   * `subagent` 是监听范围开关（tlnotify 的 `includeSubagent`）：子 Agent 一多会
+   * 刷屏，默认只听主会话，想要时再打开。
    */
   private notifyCommand(channel: ChannelAdapter, message: ImMessage): string {
     return withReplyLocale(this.ctx, () => {
@@ -704,8 +712,9 @@ export class ImEngine {
       const status = control?.status(channel.id)
       if (!control || !status?.supported) return replyText('当前账号不支持非 IM 会话推送。')
       const runtime = this.notifier?.status()
-      const usage = replyText('用法：/notify；/notify here 把当前聊天设为推送目标；/notify off 关闭；/notify on 开启；/notify reset 恢复默认目标。')
-      const action = (message.text.trim().split(/\s+/)[1] ?? '').toLowerCase()
+      const usage = replyText('用法：/notify；/notify here 把当前聊天设为推送目标；/notify off 关闭；/notify on 开启；/notify subagent on|off 是否监听子 Agent；/notify reset 恢复默认。')
+      const parts = message.text.trim().split(/\s+/).slice(1)
+      const action = (parts[0] ?? '').toLowerCase()
       if (!action) {
         const target = status.target
           ? `${status.target.kind === 'group' ? replyText('群聊') : replyText('单聊')} ${status.target.chatId}`
@@ -713,12 +722,25 @@ export class ImEngine {
         const lines = [
           replyText('推送状态：{0}', status.enabled ? replyText('已开启') : replyText('已关闭')),
           replyText('推送目标：{0}', target),
+          replyText('子 Agent：{0}', status.includeSubagent ? replyText('已监听') : replyText('不监听')),
         ]
         if (runtime?.mode) lines.push(replyText('最近投递：{0}', runtime.mode === 'active' ? replyText('主动推送') : replyText('被动回复')))
         if (runtime?.failure) lines.push(replyText('最近失败：{0}', runtime.failure.reason))
         return [...lines, '', usage].join('\n')
       }
-      if (!['here', 'off', 'on', 'reset'].includes(action)) return usage
+      if (!['here', 'off', 'on', 'reset', 'subagent'].includes(action)) return usage
+      if (action === 'subagent') {
+        const want = (parts[1] ?? '').toLowerCase()
+        if (want !== 'on' && want !== 'off') {
+          return replyText('子 Agent 当前：{0}。用法：/notify subagent on 开启；/notify subagent off 关闭（默认关闭，一次任务可能有十几个子 Agent）。',
+            status.includeSubagent ? replyText('已监听') : replyText('不监听'))
+        }
+        const result = control.set(channel.id, { subagent: want === 'on' })
+        if (!result.ok) return replyText('操作失败：{0}', result.error ?? replyText('请查看本机日志。'))
+        return want === 'on'
+          ? replyText('已监听子 Agent：子 Agent 的完成与失败也会推送。')
+          : replyText('已停止监听子 Agent：只推主会话的动态。')
+      }
       const result = control.set(channel.id, action === 'here'
         ? { chatId: message.chatId, kind: message.kind === 'group' ? 'group' : 'dm', enabled: true }
         : action === 'off' ? { enabled: false }
@@ -887,6 +909,17 @@ export class ImEngine {
     for (const [key, scope] of this.commandScopes) if (key.startsWith(channelId + ':')) scope.abort()
     this.inputScopes.get(channelId)?.abort()
     this.inputScopes.delete(channelId)
+  }
+
+  /** 子 Agent 是否也推：与 `observe` 里的过滤同一个开关，等待类通知也照它。 */
+  private watchSubagent(): boolean {
+    const value = this.notifyIncludeSubagent
+    return (typeof value === 'function' ? value() : value) === true
+  }
+
+  /** 请求是否来自子 Agent 的会话。 */
+  private isSubagentRequest(req: ApprovalRequestLike | UserQuestionRequestLike): boolean {
+    return req.agent?.session?.origin === 'subagent'
   }
 
   /** 宿主会话对象上可能带标题；拿不到就让通知退回会话短 ID。 */
@@ -1066,6 +1099,12 @@ export class ImEngine {
    */
   private async bridgeRemoteApproval(req: ApprovalRequestLike, sessionId: string, next: () => Promise<unknown>, currentContract: boolean): Promise<unknown> {
     if (!sessionId) return next()
+    // 子 Agent 的等待同样不推：一次任务十几个子 Agent 排队要权限，刷屏的正是它们。
+    // 关掉监听就把决定权原样交回网页，与「非 IM 会话只提醒」之前的做法一致。
+    if (this.isSubagentRequest(req) && !this.watchSubagent()) {
+      this.log(`[notify] 忽略子 Agent 会话 ${sessionId} 的等待审批：子 Agent 监听已关闭（/notify subagent on 可打开）`)
+      return next()
+    }
     const cancelled = currentContract ? 'cancelled' : { behavior: 'reject' as const }
     if (req.signal?.aborted) return cancelled
     const hostSignal = req.signal
@@ -1128,7 +1167,8 @@ export class ImEngine {
     const sessionId = rawSessionId ? String(rawSessionId) : ''
     // 同理：非 IM 会话的问题只在 IM 里提醒，回答仍回网页做。
     if (!sessionId || !this.router.bindingForSession(sessionId)) {
-      if (sessionId) {
+      // 子 Agent 的提问也不推：与审批、回合收口同一个开关。
+      if (sessionId && !(this.isSubagentRequest(req) && !this.watchSubagent())) {
         const first = Array.isArray(req.questions)
           ? req.questions[0] as { question?: unknown; intent?: { kind?: unknown } } | undefined
           : undefined

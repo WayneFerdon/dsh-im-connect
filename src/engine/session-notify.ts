@@ -108,9 +108,11 @@ export interface NotifyControl {
     /** 该账号所在渠道是否具备通知投递能力。 */
     supported: boolean
     enabled: boolean
+    /** 子 Agent 的动态是否也推；与 tlnotify 的 `includeSubagent` 同一开关。 */
+    includeSubagent: boolean
     target?: NotifyTarget
   }
-  set(channelId: string, patch: { chatId?: string; kind?: 'dm' | 'group'; enabled?: boolean; reset?: boolean }): { ok: boolean; error?: string }
+  set(channelId: string, patch: { chatId?: string; kind?: 'dm' | 'group'; enabled?: boolean; subagent?: boolean; reset?: boolean }): { ok: boolean; error?: string }
 }
 
 export interface NotifyOptions {
@@ -130,8 +132,12 @@ export interface NotifyOptions {
   settleMs?: number
   /** 通知正文的摘要上限，默认 600 字。 */
   bodyChars?: number
-  /** 是否也推子 Agent 的事件。默认 false——子 Agent 一多会刷屏。 */
-  includeSubagent?: boolean
+  /**
+   * 是否也推子 Agent 的事件。默认 false——子 Agent 一多会刷屏。
+   *
+   * 给函数是为了运行时开关：`/notify subagent on|off` 改完立即生效，不用重载插件。
+   */
+  includeSubagent?: boolean | (() => boolean)
   /** 详细模式名单文件；缺省只在进程内生效。 */
   detailFile?: string
   /** 名单上限，默认 100 个会话。 */
@@ -160,6 +166,8 @@ interface TurnSnapshot {
   turn?: number
   title?: string
   project?: string
+  /** 项目目录：给子任务计数做归属，不参与展示。 */
+  cwd?: string
   startedAt?: number
   tools: ToolTrace[]
   text?: string
@@ -168,6 +176,24 @@ interface TurnSnapshot {
   /** 回合开始时会话是否已绑定 IM：绑定的会话走原有被动回复。 */
   bound: boolean
 }
+
+/** 一个子 Agent 会话的活跃记录：只用于回答「现在还有几个子任务在跑」。 */
+interface SubagentTrack {
+  /** 最后一次见到它的事件的时间；长期不动就当作已经结束。 */
+  at: number
+  /** 项目目录；子任务计数优先按它归到同一个任务。 */
+  cwd?: string
+}
+
+/**
+ * 子任务多久没有动静就不再计入「进行中」。
+ *
+ * 正常路径上 `turn/end` 会把它摘掉，这个期限只兜住宿主异常退出、事件丢失的情况——
+ * 宁可少报，也不要把一个早死掉的子任务永远挂在计数里。
+ */
+const SUBAGENT_IDLE_TTL_MS = 30 * 60_000
+/** 活跃子任务表的上限：一次任务派生几十个也不至于涨内存。 */
+const MAX_SUBAGENT_TRACKS = 128
 
 /** 通知正文里的摘要长度上限；再长也不是「一眼能看完的动态」。 */
 const MAX_SUMMARY_CHARS = 600
@@ -290,6 +316,8 @@ export interface TurnNoticeInput {
   previous?: TurnHistoryEntry[]
   /** 精简模式下是否附上「看细节 /detail 短id」；默认附。 */
   detailHint?: boolean
+  /** 当前还有几个子任务在跑；0 或不给就不显示这一项。 */
+  subagents?: number
 }
 
 /** 详细模式的正文上限：既然用户主动要细节，就不该还按精简的 600 字截。 */
@@ -348,6 +376,8 @@ export function formatTurnNotice(input: TurnNoticeInput): string {
   const meta: string[] = [replyText('会话 {0}', shortSessionId(input.sessionId))]
   if (input.durationMs !== undefined) meta.push(replyText('用时 {0}', formatDuration(input.durationMs)))
   if (input.tools) meta.push(replyText('工具 {0} 次', input.tools))
+  // 子任务默认不单独通知，所以它只能在主会话的通知里露个头：不写，用户会以为收口即全部结束。
+  if (input.subagents && input.subagents > 0) meta.push(replyText('子任务 {0} 个进行中', input.subagents))
   // 精简是默认视野；只有这里能告诉用户「还能看更细」，所以带一行入口。
   if (!input.detailed && input.detailHint !== false) {
     meta.push(replyText('看细节 /detail {0}', shortSessionId(input.sessionId)))
@@ -386,6 +416,8 @@ export interface PendingNoticeInput {
   /** 详细模式：补上最近几轮，帮助判断这个请求从哪来。 */
   detailed?: boolean
   previous?: TurnHistoryEntry[]
+  /** 当前还有几个子任务在跑；0 或不给就不显示这一项。 */
+  subagents?: number
 }
 
 /**
@@ -401,6 +433,8 @@ export function formatPendingNotice(input: PendingNoticeInput, withButtons = fal
   if (input.tool?.trim()) lines.push(replyText('工具：{0}', input.tool.trim()))
   if (input.reason?.trim()) lines.push(replyText('原因：{0}', clamp(input.reason, 300)))
   if (input.prompt?.trim()) lines.push(replyText('问题：{0}', clamp(input.prompt, 300)))
+  // 等待期间子任务仍在跑：用户要判断「现在去处理，还是再等等」。
+  if (input.subagents && input.subagents > 0) lines.push(replyText('子任务 {0} 个进行中', input.subagents))
   if (input.detailed) appendHistory(lines, input.previous ?? [])
   lines.push('', withButtons
     ? replyText('点击下方按钮即可处理，无需回复文字；不点时网页上的提示仍然有效。')
@@ -454,6 +488,15 @@ export class SessionNotifier {
   private readonly settled = new Map<string, { timer: ReturnType<typeof setTimeout>; kind: TurnNoticeKind }>()
   /** 详细模式名单：按会话升级，落盘后重启仍生效。 */
   private readonly details: DetailModeStore
+  /** 已因「不监听子 Agent」跳过过的会话：只记一次日志，别把日志刷满。 */
+  private readonly skippedSubagents = new Set<string>()
+  /**
+   * 正在跑的子 Agent 会话。
+   *
+   * 与「是否推送子 Agent」是两件事：默认不推它自己的通知，但主会话收口时仍要
+   * 报出「还有 N 个子任务在跑」，否则用户会以为这一轮结束就是全部结束。
+   */
+  private readonly subagentTracks = new Map<string, SubagentTrack>()
   /** 最近见过的会话：`/detail <短id>` 要靠它把短 id 还原成完整 id。 */
   private readonly known = new Map<string, { title?: string; project?: string }>()
   /** 每个会话最近几轮：详细模式的「最近 N 轮」。 */
@@ -481,6 +524,17 @@ export class SessionNotifier {
 
   status(): NotifyStatus {
     return { ...this.state }
+  }
+
+  /** 子 Agent 是否也推：账号级开关随时可能被 `/notify subagent on` 改掉，每次判定都重读。 */
+  private get includeSubagent(): boolean {
+    const value = this.options.includeSubagent
+    return (typeof value === 'function' ? value() : value) === true
+  }
+
+  /** 这个开关对外也要能读：`/notify` 状态页与「为什么没通知」都要靠它。 */
+  get subagentEnabled(): boolean {
+    return this.includeSubagent
   }
 
   /** 账号级默认是否已按详细渲染。 */
@@ -527,6 +581,68 @@ export class SessionNotifier {
   }
 
   /**
+   * 跳过子 Agent 时留一行日志，每个会话只记一次。
+   *
+   * 一次任务十几个子 Agent、每个又推几十条事件，逐条记录会把 `gateway.log` 刷满；
+   * 但「这个会话怎么完全没通知」又必须能查——所以按会话去重，一行就够定位。
+   */
+  private noteSkippedSubagent(id: string): void {
+    if (this.skippedSubagents.has(id)) return
+    this.skippedSubagents.add(id)
+    if (this.skippedSubagents.size > 200) {
+      const oldest = this.skippedSubagents.values().next().value
+      if (oldest !== undefined) this.skippedSubagents.delete(oldest)
+    }
+    this.options.log(`[notify] 忽略子 Agent 会话 ${id}：子 Agent 监听已关闭（/notify subagent on 可打开）`)
+  }
+
+  /**
+   * 登记一个子 Agent 会话的活跃状态。
+   *
+   * `turn/end` 摘掉它，其余事件当心跳刷新时间。这与「是否推送子 Agent 的通知」
+   * 是两件事：默认不推它自己的动态，但主会话收口时仍要报出还有几个在跑。
+   */
+  private trackSubagent(id: string, session: { header?: { cwd?: string } }, event: { type?: string }): void {
+    if (event.type === 'turn/end') {
+      this.subagentTracks.delete(id)
+      return
+    }
+    const cwd = session.header?.cwd
+    const prev = this.subagentTracks.get(id)
+    if (prev) {
+      // 重新插入让它排到「最近使用」的位置，裁剪时先丢最久没动静的。
+      this.subagentTracks.delete(id)
+      this.subagentTracks.set(id, { at: this.now(), cwd: prev.cwd ?? cwd })
+      return
+    }
+    this.subagentTracks.set(id, { at: this.now(), ...(cwd ? { cwd } : {}) })
+    while (this.subagentTracks.size > MAX_SUBAGENT_TRACKS) {
+      const oldest = this.subagentTracks.keys().next().value
+      if (oldest === undefined) break
+      this.subagentTracks.delete(oldest)
+    }
+  }
+
+  /**
+   * 当前进行中的子任务数量。
+   *
+   * 优先只数同一个项目（cwd）下的：并行跑两个任务时不该把别人的子任务算进来。
+   * 子 Agent 会话常常拿不到 cwd，所以只有确实有记录带 cwd 时才按项目过滤，
+   * 否则退回全局——宁可串报也不要一律漏报（漏报等于这个功能不存在）。
+   *
+   * @param cwd    主会话的项目目录；不给就数全局。
+   * @param except 要排除的会话 id：正在推送的这个会话是子 Agent 时，不该把自己数进去。
+   */
+  activeSubagents(cwd?: string, except?: string): number {
+    const now = this.now()
+    for (const [id, track] of this.subagentTracks) if (now - track.at > SUBAGENT_IDLE_TTL_MS) this.subagentTracks.delete(id)
+    const live = [...this.subagentTracks.entries()].filter(([id]) => id !== except)
+    if (!cwd) return live.length
+    if (!live.some(([, track]) => track.cwd)) return live.length
+    return live.filter(([, track]) => track.cwd === cwd).length
+  }
+
+  /**
    * 消费一条全局会话事件。
    *
    * 只关心能把一个回合收敛成结论的几类事件，逐 token 的增量不参与：流式内容
@@ -539,8 +655,15 @@ export class SessionNotifier {
     if (this.disposed) return
     const id = String(session.id ?? '')
     if (id === '') return
-    // 子 Agent 与主会话是两件事：一次任务里可能有十几个，用户关心的是主会话。
-    if (session.origin === 'subagent' && this.options.includeSubagent !== true) return
+    if (session.origin === 'subagent') {
+      // 先记账：即便不推它自己的通知，主会话收口时也要报「还有几个子任务在跑」。
+      this.trackSubagent(id, session, event)
+      // 子 Agent 与主会话是两件事：一次任务里可能有十几个，用户关心的是主会话。
+      if (!this.includeSubagent) {
+        this.noteSkippedSubagent(id)
+        return
+      }
+    }
     const data = (event.data ?? {}) as NotifyEventData
     this.rememberKnown(id, session)
     if (event.type === 'session/title') {
@@ -558,6 +681,7 @@ export class SessionNotifier {
         ...(Number.isSafeInteger(data.turn) ? { turn: data.turn as number } : {}),
         ...(typeof session.title === 'string' && session.title.trim() ? { title: session.title.trim() } : {}),
         ...(projectNameOf(session) ? { project: projectNameOf(session) } : {}),
+        ...(session.header?.cwd ? { cwd: session.header.cwd } : {}),
         startedAt: this.now(),
         tools: [],
         bound: this.options.isImBound(id),
@@ -620,6 +744,7 @@ export class SessionNotifier {
     const snapshot = this.snapshots.get(sessionId)
     const title = detail.title || this.composeTitle(sessionId, snapshot, {})
     const detailed = this.isDetailed(sessionId)
+    const subagents = this.activeSubagents(snapshot?.cwd, sessionId)
     const body = (withButtons: boolean) => this.localize(() => formatPendingNotice({
       kind, sessionId,
       ...(title ? { title } : {}),
@@ -627,6 +752,7 @@ export class SessionNotifier {
       ...(detail.reason ? { reason: detail.reason } : {}),
       ...(detail.prompt ? { prompt: detail.prompt } : {}),
       ...(detailed ? { detailed: true, previous: this.historyFor(sessionId) } : {}),
+      ...(subagents > 0 ? { subagents } : {}),
     }, withButtons))
     const interactive = detail.interactive
     if (interactive && this.options.sendInteractive) {
@@ -650,6 +776,7 @@ export class SessionNotifier {
     this.sentAt.length = 0
     this.known.clear()
     this.history.clear()
+    this.subagentTracks.clear()
   }
 
   private snapshot(id: string, session: { title?: unknown; header?: { cwd?: string } }): TurnSnapshot {
@@ -658,6 +785,7 @@ export class SessionNotifier {
       snapshot = {
         ...(typeof session.title === 'string' && session.title.trim() ? { title: session.title.trim() } : {}),
         ...(projectNameOf(session) ? { project: projectNameOf(session) } : {}),
+        ...(session.header?.cwd ? { cwd: session.header.cwd } : {}),
         tools: [],
         bound: this.options.isImBound(id),
       }
@@ -714,6 +842,8 @@ export class SessionNotifier {
     const title = this.composeTitle(id, snapshot, session)
     const error = reasonText((data.reason as { error?: unknown } | undefined)?.error)
     const detailed = this.isDetailed(id)
+    // 子任务默认不单独通知，所以「还有几个在跑」只能挂在主会话的收口里。
+    const subagents = this.activeSubagents(snapshot.cwd ?? session.header?.cwd, id)
     const text = this.localize(() => formatTurnNotice({
       kind,
       sessionId: id,
@@ -728,6 +858,7 @@ export class SessionNotifier {
         toolTraces: snapshot.tools,
         previous,
       } : {}),
+      ...(subagents > 0 ? { subagents } : {}),
       bodyChars: this.bodyChars,
     }))
     // 完成可以等一个静默期：连发几条消息时中间轮的结论会被下一轮取代。

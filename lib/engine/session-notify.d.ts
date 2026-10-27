@@ -58,12 +58,15 @@ export interface NotifyControl {
         /** 该账号所在渠道是否具备通知投递能力。 */
         supported: boolean;
         enabled: boolean;
+        /** 子 Agent 的动态是否也推；与 tlnotify 的 `includeSubagent` 同一开关。 */
+        includeSubagent: boolean;
         target?: NotifyTarget;
     };
     set(channelId: string, patch: {
         chatId?: string;
         kind?: 'dm' | 'group';
         enabled?: boolean;
+        subagent?: boolean;
         reset?: boolean;
     }): {
         ok: boolean;
@@ -87,8 +90,12 @@ export interface NotifyOptions {
     settleMs?: number;
     /** 通知正文的摘要上限，默认 600 字。 */
     bodyChars?: number;
-    /** 是否也推子 Agent 的事件。默认 false——子 Agent 一多会刷屏。 */
-    includeSubagent?: boolean;
+    /**
+     * 是否也推子 Agent 的事件。默认 false——子 Agent 一多会刷屏。
+     *
+     * 给函数是为了运行时开关：`/notify subagent on|off` 改完立即生效，不用重载插件。
+     */
+    includeSubagent?: boolean | (() => boolean);
     /** 详细模式名单文件；缺省只在进程内生效。 */
     detailFile?: string;
     /** 名单上限，默认 100 个会话。 */
@@ -155,6 +162,8 @@ export interface TurnNoticeInput {
     previous?: TurnHistoryEntry[];
     /** 精简模式下是否附上「看细节 /detail 短id」；默认附。 */
     detailHint?: boolean;
+    /** 当前还有几个子任务在跑；0 或不给就不显示这一项。 */
+    subagents?: number;
 }
 /** 工具构成：`bash×3、read×2`，最多列 6 种。 */
 export declare function toolSummary(tools: readonly ToolTrace[], limit?: number): string | undefined;
@@ -184,6 +193,8 @@ export interface PendingNoticeInput {
     /** 详细模式：补上最近几轮，帮助判断这个请求从哪来。 */
     detailed?: boolean;
     previous?: TurnHistoryEntry[];
+    /** 当前还有几个子任务在跑；0 或不给就不显示这一项。 */
+    subagents?: number;
 }
 /**
  * 等待类通知。
@@ -208,6 +219,15 @@ export declare class SessionNotifier {
     private readonly settled;
     /** 详细模式名单：按会话升级，落盘后重启仍生效。 */
     private readonly details;
+    /** 已因「不监听子 Agent」跳过过的会话：只记一次日志，别把日志刷满。 */
+    private readonly skippedSubagents;
+    /**
+     * 正在跑的子 Agent 会话。
+     *
+     * 与「是否推送子 Agent」是两件事：默认不推它自己的通知，但主会话收口时仍要
+     * 报出「还有 N 个子任务在跑」，否则用户会以为这一轮结束就是全部结束。
+     */
+    private readonly subagentTracks;
     /** 最近见过的会话：`/detail <短id>` 要靠它把短 id 还原成完整 id。 */
     private readonly known;
     /** 每个会话最近几轮：详细模式的「最近 N 轮」。 */
@@ -223,6 +243,10 @@ export declare class SessionNotifier {
     private disposed;
     constructor(options: NotifyOptions);
     status(): NotifyStatus;
+    /** 子 Agent 是否也推：账号级开关随时可能被 `/notify subagent on` 改掉，每次判定都重读。 */
+    private get includeSubagent();
+    /** 这个开关对外也要能读：`/notify` 状态页与「为什么没通知」都要靠它。 */
+    get subagentEnabled(): boolean;
     /** 账号级默认是否已按详细渲染。 */
     get detailDefault(): boolean;
     /** 这个会话是否按详细模式渲染：账号默认优先，其次看名单。 */
@@ -244,6 +268,31 @@ export declare class SessionNotifier {
         id: string;
         title?: string;
     } | undefined;
+    /**
+     * 跳过子 Agent 时留一行日志，每个会话只记一次。
+     *
+     * 一次任务十几个子 Agent、每个又推几十条事件，逐条记录会把 `gateway.log` 刷满；
+     * 但「这个会话怎么完全没通知」又必须能查——所以按会话去重，一行就够定位。
+     */
+    private noteSkippedSubagent;
+    /**
+     * 登记一个子 Agent 会话的活跃状态。
+     *
+     * `turn/end` 摘掉它，其余事件当心跳刷新时间。这与「是否推送子 Agent 的通知」
+     * 是两件事：默认不推它自己的动态，但主会话收口时仍要报出还有几个在跑。
+     */
+    private trackSubagent;
+    /**
+     * 当前进行中的子任务数量。
+     *
+     * 优先只数同一个项目（cwd）下的：并行跑两个任务时不该把别人的子任务算进来。
+     * 子 Agent 会话常常拿不到 cwd，所以只有确实有记录带 cwd 时才按项目过滤，
+     * 否则退回全局——宁可串报也不要一律漏报（漏报等于这个功能不存在）。
+     *
+     * @param cwd    主会话的项目目录；不给就数全局。
+     * @param except 要排除的会话 id：正在推送的这个会话是子 Agent 时，不该把自己数进去。
+     */
+    activeSubagents(cwd?: string, except?: string): number;
     /**
      * 消费一条全局会话事件。
      *

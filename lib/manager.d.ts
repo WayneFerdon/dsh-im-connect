@@ -115,7 +115,8 @@ export declare class ChannelManager {
     private readonly notifyMinIntervalMs;
     private readonly notifySettleMs;
     private readonly notifyBodyChars;
-    private readonly notifySubagent;
+    /** 插件配置里的子 Agent 监听：账号没显式选过时的默认值。 */
+    private readonly notifySubagentDefault;
     private readonly notifyDefaultDetailed;
     private readonly notifyHistoryTurns;
     private store;
@@ -137,6 +138,7 @@ export declare class ChannelManager {
         notifyMinIntervalMs?: number;
         notifySettleMs?: number;
         notifyBodyChars?: number;
+        /** 子 Agent 监听的账号级默认值；`/notify subagent on|off` 可以覆盖它。 */
         notifySubagent?: boolean;
         /** 账号级默认：所有会话都按详细渲染（`notifyVerbosity: detail`）。 */
         notifyDefaultDetailed?: boolean;
@@ -158,6 +160,8 @@ export declare class ChannelManager {
      * 只有「运行中 + 渠道实现了通知投递 + 解析得出目标 + 没被 /notify off 关掉」
      * 的账号参与；多账号时取第一个，避免同一条动态在几个机器人之间重复推送。
      */
+    /** 指定账号的原始记录；`/notify` 的读写都按「当前账号」走，不跟着第一个账号跑。 */
+    private accountEntry;
     private notifyAccount;
     private notifyTarget;
     /**
@@ -167,6 +171,13 @@ export declare class ChannelManager {
      */
     private resolveNotifyChat;
     private notifyStatus;
+    /**
+     * 子 Agent 是否也监听：账号显式选过就用它，否则用插件配置（`notifySubagent`，默认否）。
+     *
+     * 与 tlnotify 的 `events.includeSubagent` 同一开关，只是落在这个账号的配置里——
+     * 一次任务可能有十几个子 Agent，默认只听主会话。
+     */
+    private includeSubagent;
     private setNotify;
     private notifyEvents;
     connect(id: ChannelId, config?: Record<string, string>, settings?: Record<string, unknown>): Promise<{

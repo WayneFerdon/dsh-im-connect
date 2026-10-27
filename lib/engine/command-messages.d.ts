@@ -462,6 +462,7 @@ export declare const commandEnglish: {
     readonly "\u4F1A\u8BDD {0}": "Session {0}";
     readonly "\u7528\u65F6 {0}": "Took {0}";
     readonly "\u5DE5\u5177 {0} \u6B21": "{0} tool calls";
+    readonly "\u5B50\u4EFB\u52A1 {0} \u4E2A\u8FDB\u884C\u4E2D": "{0} sub-tasks running";
     readonly "\u95EE\u9898\uFF1A{0}": "Question: {0}";
     readonly "{0} \u79D2": "{0}s";
     readonly "{0} \u5206": "{0}m";
@@ -477,7 +478,13 @@ export declare const commandEnglish: {
     readonly 被动回复: "passive reply";
     readonly "\u6700\u8FD1\u5931\u8D25\uFF1A{0}": "Last failure: {0}";
     readonly "\u5F53\u524D\u8D26\u53F7\u4E0D\u652F\u6301\u975E IM \u4F1A\u8BDD\u63A8\u9001\u3002": "This account cannot push updates for non-IM sessions.";
-    readonly "\u7528\u6CD5\uFF1A/notify\uFF1B/notify here \u628A\u5F53\u524D\u804A\u5929\u8BBE\u4E3A\u63A8\u9001\u76EE\u6807\uFF1B/notify off \u5173\u95ED\uFF1B/notify on \u5F00\u542F\uFF1B/notify reset \u6062\u590D\u9ED8\u8BA4\u76EE\u6807\u3002": "Usage: /notify; /notify here makes this chat the push target; /notify off disables; /notify on enables; /notify reset restores the default target.";
+    readonly "\u7528\u6CD5\uFF1A/notify\uFF1B/notify here \u628A\u5F53\u524D\u804A\u5929\u8BBE\u4E3A\u63A8\u9001\u76EE\u6807\uFF1B/notify off \u5173\u95ED\uFF1B/notify on \u5F00\u542F\uFF1B/notify subagent on|off \u662F\u5426\u76D1\u542C\u5B50 Agent\uFF1B/notify reset \u6062\u590D\u9ED8\u8BA4\u3002": "Usage: /notify; /notify here makes this chat the push target; /notify off disables; /notify on enables; /notify subagent on|off toggles sub-agent updates; /notify reset restores defaults.";
+    readonly "\u5B50 Agent\uFF1A{0}": "Sub-agents: {0}";
+    readonly 已监听: "watched";
+    readonly 不监听: "ignored";
+    readonly "\u5B50 Agent \u5F53\u524D\uFF1A{0}\u3002\u7528\u6CD5\uFF1A/notify subagent on \u5F00\u542F\uFF1B/notify subagent off \u5173\u95ED\uFF08\u9ED8\u8BA4\u5173\u95ED\uFF0C\u4E00\u6B21\u4EFB\u52A1\u53EF\u80FD\u6709\u5341\u51E0\u4E2A\u5B50 Agent\uFF09\u3002": "Sub-agents are currently {0}. Usage: /notify subagent on to watch them; /notify subagent off to ignore them (off by default — one task can spawn a dozen).";
+    readonly "\u5DF2\u76D1\u542C\u5B50 Agent\uFF1A\u5B50 Agent \u7684\u5B8C\u6210\u4E0E\u5931\u8D25\u4E5F\u4F1A\u63A8\u9001\u3002": "Sub-agents are now watched: their completion and failures will be pushed too.";
+    readonly "\u5DF2\u505C\u6B62\u76D1\u542C\u5B50 Agent\uFF1A\u53EA\u63A8\u4E3B\u4F1A\u8BDD\u7684\u52A8\u6001\u3002": "Sub-agents are ignored again: only the main session's updates are pushed.";
     readonly "\u5DF2\u628A\u5F53\u524D\u804A\u5929\u8BBE\u4E3A\u975E IM \u4F1A\u8BDD\u7684\u63A8\u9001\u76EE\u6807\u3002": "This chat is now the push target for non-IM sessions.";
     readonly "\u5DF2\u5173\u95ED\u975E IM \u4F1A\u8BDD\u63A8\u9001\u3002": "Push updates for non-IM sessions are off.";
     readonly "\u5DF2\u5F00\u542F\u975E IM \u4F1A\u8BDD\u63A8\u9001\u3002": "Push updates for non-IM sessions are on.";
@@ -488,7 +495,7 @@ export declare const commandEnglish: {
     readonly "\u64CD\u4F5C\u5931\u8D25\uFF1A{0}": "Action failed: {0}";
     readonly 账号不存在: "This account does not exist";
     readonly "\u4FDD\u5B58\u5931\u8D25\uFF0C\u8BF7\u67E5\u770B\u672C\u673A\u65E5\u5FD7\u3002": "Saving failed. Check the local logs.";
-    readonly "/notify \u2014 \u67E5\u770B\u6216\u8BBE\u7F6E\u7F51\u9875\u4F1A\u8BDD\u7684\u63A8\u9001\u76EE\u6807\uFF08\u5B50\u547D\u4EE4\uFF1Ahere / on / off / reset\uFF09": "/notify — view or set the push target for web sessions (subcommands: here / on / off / reset)";
+    readonly "/notify \u2014 \u67E5\u770B\u6216\u8BBE\u7F6E\u7F51\u9875\u4F1A\u8BDD\u7684\u63A8\u9001\u76EE\u6807\uFF08\u5B50\u547D\u4EE4\uFF1Ahere / on / off / reset / subagent\uFF09": "/notify — view or set the push target for web sessions (subcommands: here / on / off / reset / subagent)";
     readonly "\u7B49 {0} \u79CD": "{0} kinds";
     readonly 失败: "failed";
     readonly "\u5931\u8D25\u7684\u5DE5\u5177\uFF1A": "Failed tools:";
