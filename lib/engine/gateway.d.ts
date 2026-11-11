@@ -80,6 +80,9 @@ export declare class ImEngine {
     private readonly queues;
     private readonly interactionQueues;
     private readonly streams;
+    private readonly thinking;
+    /** 每个聊天当前回合的中间态计数：思考字数、工具步数、正文是否已开流。 */
+    private readonly streamHints;
     private readonly disposeEvents;
     private readonly wrappedUserQuestionServices;
     private legacyServiceTimer?;
@@ -99,6 +102,9 @@ export declare class ImEngine {
     private readonly notifyControl?;
     /** 子 Agent 监听开关；给函数时每次判定都重读，`/notify subagent on` 改完立即生效。 */
     private readonly notifyIncludeSubagent?;
+    /** 通知目标解析：bridge 的「网页先答」收口要在原推送目标上补一句已结算。 */
+    private readonly notifyResolve?;
+    private readonly replyFinalization;
     /**
      * @param sendRetryDelaysMs 分片发送退避表；测试可传 `[0]` 关闭等待。
      * @param topicTitleFile 话题名状态文件；缺省只在进程内去重。
@@ -148,6 +154,15 @@ export declare class ImEngine {
     private detailCommand;
     private handleCommand;
     private takeMergedMessages;
+    /**
+     * 距上一条消息超过阈值时换会话：隔了很久回来，通常不是同一件事。
+     *
+     * 旧会话仍在运行时不换，避免把长任务的补充指令切进新上下文；换完在聊天里说明一次，
+     * 旧会话仍可用 `/sessions` 找回。
+     */
+    private rotateIdleSession;
+    /** 会话是否仍在运行；查不到状态时按运行中处理，宁可延续上下文也不切断任务。 */
+    private sessionRunning;
     private inject;
     private cancelInputs;
     /** 子 Agent 是否也推：与 `observe` 里的过滤同一个开关，等待类通知也照它。 */
@@ -202,6 +217,8 @@ export declare class ImEngine {
     private guard;
     private logHookFailure;
     private onSessionEvent;
+    /** 取流后因会话失效等原因放弃收口时，清掉只有状态、没有正文的占位。 */
+    private discardEmptyTake;
     private processSessionEvent;
     /**
      * 把会话标题写成话题名。
@@ -224,6 +241,22 @@ export declare class ImEngine {
     private notifyCompletion;
     /** 逐片发送；返回是否至少送达过一片，供调用方决定是否标记已投递。 */
     private deliver;
+    /**
+     * 打开分段回复后按标记切消息。
+     *
+     * 渠道未开放、账号没开启、正文里没有标记、或标记全在围栏代码块里时，
+     * 返回原文一条，后续仍走原有投递路径，行为与发布前一致。
+     */
+    private segmentBubbles;
+    /** 逐条发送切好的分段消息，条与条之间随机留间隔；中途失败立即停，不整条重发。 */
+    private deliverSegments;
+    /** 分段回复的第一条也要等一个随机间隔；等待被 dispose 中止时返回 false。 */
+    private pauseBeforeSegment;
+    /**
+     * 给系统提示用的分段说明：只对本插件已绑定、且渠道已开放的会话生效，
+     * 未绑定或该账号没开启分段回复时返回空串，提示词与发布前一致。
+     */
+    segmentInstructionForSession(sessionId: string): string;
     /**
      * 发送一个分片，平台明确拒绝时按 {@link SEND_RETRY_DELAYS_MS} 退避重试。
      * 结果不明的失败（超时、网络中断）立即返回：请求可能已经送达。

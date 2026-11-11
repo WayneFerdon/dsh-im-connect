@@ -39,6 +39,12 @@ export declare const commandEnglish: {
     readonly "\u672C\u6B21\u5904\u7406\u5DF2\u8FBE\u5230\u8F93\u51FA\u957F\u5EA6\u4E0A\u9650\uFF0C\u5DF2\u8FD4\u56DE\u7684\u5185\u5BB9\u4FDD\u7559\u3002\u53EF\u53D1\u9001\u300C\u7EE7\u7EED\u300D\u63A5\u7EED\u751F\u6210\u3002": "This turn reached the maximum output length. Any results already sent are kept. Send \"continue\" to proceed.";
     readonly "\u672C\u6B21\u5904\u7406\u5931\u8D25\uFF0C\u5DF2\u8FD4\u56DE\u7684\u5185\u5BB9\u4FDD\u7559\u3002\u8BF7\u67E5\u770B\u4F1A\u8BDD\u72B6\u6001\uFF0C\u6216\u8865\u5145\u8981\u6C42\u540E\u91CD\u8BD5\u3002": "This turn failed. Any results already sent are kept. Check the session status, or send more details to try again.";
     readonly "\u672C\u6B21\u5904\u7406\u5DF2\u7ED3\u675F\uFF0C\u672A\u8FD4\u56DE\u53EF\u6295\u9012\u7684\u7ED3\u679C\u3002\u53EF\u8865\u5145\u8981\u6C42\u540E\u7EE7\u7EED\u3002": "This turn ended without a deliverable result. Send more details to continue.";
+    readonly 工具: "tool";
+    readonly "\u7B2C {0} \u6B65": "Step {0}";
+    readonly "\uD83E\uDDE0 \u601D\u8003\u4E2D\u2026": "🧠 Thinking…";
+    readonly "\uD83E\uDDE0 \u601D\u8003\u4E2D\u2026 {0} \u5B57": "🧠 Thinking… {0} chars";
+    readonly "\uD83E\uDDE0 \u601D\u8003\u4E2D\u2026 \u00B7 {0} \u5B57": "🧠 Thinking… · {0} chars";
+    readonly "\uD83E\uDDE0 \u601D\u8003\u8FC7\u7A0B \u00B7 {0} \u5B57": "🧠 Thought process · {0} chars";
     readonly "\u4E5F\u53EF\u4F7F\u7528 /reasoning id:\u7B49\u7EA7ID\uFF1B\u5E8F\u53F7 15 \u5206\u949F\u5185\u6709\u6548\u3002": "You can also use /reasoning id:effort-ID. List numbers are valid for 15 minutes.";
     readonly "\u7528\u6CD5\uFF1A/menu [sessions|workspaces|models|presets|reasoning] [\u9875\u7801]": "Usage: /menu [sessions|workspaces|models|presets|reasoning] [page]";
     readonly "\u9009\u62E9\u5DF2\u8FC7\u671F\uFF0C\u6216\u4F1A\u8BDD\u3001\u6A21\u578B\u5DF2\u53D8\u5316\u3002\u8BF7\u53D1\u9001 /reasoning \u91CD\u65B0\u9009\u62E9\u3002": "This selection expired, or the session or model changed. Send /reasoning to choose again.";
@@ -525,5 +531,9 @@ export declare const commandEnglish: {
     readonly 退出计划模式: "Exit plan mode";
     readonly 查看进度: "View progress";
     readonly 查看目标: "View goal";
+    readonly "IM \u5206\u6BB5\u56DE\u590D\u5DF2\u5F00\u542F\uFF1A\u8BF7\u628A\u8FD9\u6B21\u56DE\u590D\u62C6\u6210\u51E0\u6761\u77ED\u6D88\u606F\uFF0C\u6BCF\u6761\u4E4B\u95F4\u5355\u72EC\u4E00\u884C\u5199 {0}\u3002\u901A\u5E38 2 \u5230 4 \u6761\uFF0C\u4E00\u6761\u8BB2\u4E00\u4EF6\u4E8B\uFF1B\u4EE3\u7801\u5757\u3001\u8868\u683C\u548C\u94FE\u63A5\u91CC\u4E0D\u8981\u5199\u5206\u9694\u884C\u3002": "Segmented IM replies are on: split this reply into a few short messages and write {0} alone on its own line between them. Two to four messages is typical, one point each. Never put that separator line inside code blocks, tables, or links.";
+    readonly "\u8DDD\u4E0A\u4E00\u6761\u6D88\u606F\u5DF2\u8D85\u8FC7 {0}\uFF0C\u5DF2\u5F00\u542F\u65B0\u4F1A\u8BDD\uFF1B\u65E7\u4F1A\u8BDD\u53EF\u7528 /sessions \u627E\u56DE\u3002": "It has been over {0} since the last message, so a new session was started. The previous session is still available via /sessions.";
+    readonly "{0} \u5C0F\u65F6": "{0} hours";
+    readonly "{0} \u5206\u949F": "{0} minutes";
 };
 //# sourceMappingURL=command-messages.d.ts.map

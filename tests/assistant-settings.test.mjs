@@ -36,9 +36,9 @@ test('DSH 子包依赖声明与客户端和服务端实际使用保持一致', (
   const hostUnion = '>=0.2.0-rc.1 <0.3.0-0'
   for (const packageName of dshPackages) {
     assert.equal(manifest.peerDependencies[packageName], hostUnion)
-    assert.equal(manifest.devDependencies[packageName], '0.2.1-rc.3')
+    assert.equal(manifest.devDependencies[packageName], '0.2.2-rc.1')
   }
-  assert.equal(manifest.devDependencies['@deepseek-ai/cordis'], '4.0.5')
+  assert.equal(manifest.devDependencies['@deepseek-ai/cordis'], '4.1.0')
   assert.equal(
     manifest.peerDependencies['@deepseek-ai/dsh-client-runtime'],
     undefined,
@@ -61,7 +61,7 @@ test('client.js 依赖的宿主模块必须在 dsh.client.inject 中声明', () 
   for (const name of new Set(required)) assert.ok(injected.has(name), `${name} 未在 dsh.client.inject 中声明`)
 })
 
-function makeManager(t, ctx = {}) {
+function makeManager(t, ctx = {}, engineOverrides = {}) {
   const stateDir = mkdtempSync(join(tmpdir(), 'im-connect-assistant-'))
   const permissionPresets = {
     names: ['review', 'workspace-write', 'danger-full-access'],
@@ -75,6 +75,7 @@ function makeManager(t, ctx = {}) {
     agentPreset: 'standard',
     mergeTimeoutSecs: 5,
     permissionPreset: 'review',
+    ...engineOverrides,
   }
   const manager = new ChannelManager({ ctx: { ...ctx, permissionPresets }, stateDir, log: () => undefined, engineConfig })
   t.after(() => {
@@ -484,6 +485,290 @@ test('设置导航图标走通用 mask 注入，不改宿主 svg 内容', () => 
   assert.equal(button.hasAttribute('data-ima-nav-icon'), true)
   assert.equal(restoreSettingsNavIcon(button), true)
   assert.equal(button.getAttribute('data-ima-nav-icon'), null)
+
+  // 跨版本与空白容错回归：宿主在 Alpha/Web 或不同语言下空格不一致、带 span 标签
+  const span = { textContent: 'IM 助理' }
+  const buttonWithSpan = {
+    textContent: '   IM 助理   ',
+    attributes: new Map(),
+    children: [svg, span],
+    style: { setProperty() {} },
+    querySelector(selector) { return selector === 'span' ? span : null },
+    hasAttribute(name) { return this.attributes.has(name) },
+    getAttribute(name) { return this.attributes.has(name) ? this.attributes.get(name) : null },
+    setAttribute(name, value) { this.attributes.set(name, String(value)) },
+    removeAttribute(name) { this.attributes.delete(name) },
+  }
+  // 字典返回无空格 "IM助理"，DOM 渲染带空格 "IM 助理"
+  assert.equal(applySettingsNavIcon(buttonWithSpan, () => 'IM助理'), true, '无空格字典必须匹配带空格导航行')
+  assert.equal(buttonWithSpan.hasAttribute('data-ima-nav-icon'), true)
+  buttonWithSpan.attributes.clear()
+
+  // 英文与大小写容错
+  span.textContent = 'IM Assistant'
+  buttonWithSpan.textContent = 'IM Assistant'
+  assert.equal(applySettingsNavIcon(buttonWithSpan, () => 'IM助理'), true, '英文导航行在中文配置下也能识别')
+  assert.equal(buttonWithSpan.hasAttribute('data-ima-nav-icon'), true)
+  buttonWithSpan.attributes.clear()
+
+  // 词典未就绪（返回 key "settings.label"）也能通过自身别名识别
+  span.textContent = 'IM 助理'
+  buttonWithSpan.textContent = 'IM 助理'
+  assert.equal(applySettingsNavIcon(buttonWithSpan, () => 'settings.label'), true, '词典未就绪时也能通过自身别名识别')
+  assert.equal(buttonWithSpan.hasAttribute('data-ima-nav-icon'), true)
+  buttonWithSpan.attributes.clear()
+
+  // 老宿主回归：老宿主原生图标为 <svg class="...navIcon">，不得被误判为新版插槽容器导致 marker 被移除
+  const oldHostSvgWithNavIcon = {
+    tagName: 'SVG',
+    className: 'dcu-nav-item-navIcon',
+    innerHTML: '<path d="gear"/>',
+  }
+  const oldHostButton = {
+    textContent: 'IM 助理',
+    attributes: new Map(),
+    children: [oldHostSvgWithNavIcon, span],
+    querySelector(selector) {
+      if (selector === 'span') return span
+      if (selector === 'span[class*="navIcon"]') return null
+      if (selector === '[class*="navIcon"]') return oldHostSvgWithNavIcon
+      return null
+    },
+    hasAttribute(name) { return this.attributes.has(name) },
+    getAttribute(name) { return this.attributes.has(name) ? this.attributes.get(name) : null },
+    setAttribute(name, value) { this.attributes.set(name, String(value)) },
+    removeAttribute(name) { this.attributes.delete(name) },
+  }
+  assert.equal(applySettingsNavIcon(oldHostButton, () => 'IM 助理'), true, '老宿主带 navIcon 类名的 svg 不得误判为插槽容器，必须打上 marker')
+  assert.equal(oldHostButton.hasAttribute('data-ima-nav-icon'), true)
+
+  // 新宿主防御：带 navIcon 类的容器被识别为已有插槽，不打 marker 且移除残留
+  const newHostIconSpan = {
+    tagName: 'SPAN',
+    className: 'navIcon dcu-nav-icon',
+    getAttribute() { return null },
+  }
+  const newHostButton = {
+    textContent: 'IM 助理',
+    attributes: new Map([['data-ima-nav-icon', '']]),
+    children: [newHostIconSpan, span],
+    querySelector(selector) {
+      if (selector === 'span') return span
+      if (selector.includes('navIcon')) return newHostIconSpan
+      return null
+    },
+    hasAttribute(name) { return this.attributes.has(name) },
+    getAttribute(name) { return this.attributes.has(name) ? this.attributes.get(name) : null },
+    setAttribute(name, value) { this.attributes.set(name, String(value)) },
+    removeAttribute(name) { this.attributes.delete(name) },
+  }
+  assert.equal(applySettingsNavIcon(newHostButton, () => 'IM 助理'), true, '新版宿主插槽容器存在时必须移除 DOM marker')
+  assert.equal(newHostButton.hasAttribute('data-ima-nav-icon'), false)
+  assert.equal(applySettingsNavIcon(newHostButton, () => 'IM 助理'), false, '新宿主下不重复打 marker')
+
+  // 移动端抽屉/侧栏入口防御：在移动端 role="dialog" 抽屉下，侧栏按钮绝不能被打上 marker，且已有残留必须自愈清理
+  const sidebarGlyph = {
+    tagName: 'SPAN',
+    className: 'dcu-sb-glyph',
+    getAttribute(name) { return name === 'aria-hidden' ? 'true' : null },
+  }
+  const sidebarTitle = { textContent: 'IM 助理' }
+  const mobileSidebarButton = {
+    className: 'dcu-sb-row dcu-sb-more-item',
+    textContent: 'IM 助理',
+    attributes: new Map([['data-ima-nav-icon', '']]),
+    children: [sidebarGlyph, sidebarTitle],
+    closest(selector) {
+      if (selector.includes('.dcu-sb-root') || selector.includes('.dcu-sidebar-nav-root')) return {}
+      return null
+    },
+    matches(selector) {
+      return selector.includes('.dcu-sb-row')
+    },
+    querySelector(selector) {
+      if (selector === 'span') return sidebarTitle
+      if (selector.includes('glyph') || selector.includes('dcu-sb-glyph')) return sidebarGlyph
+      return null
+    },
+    hasAttribute(name) { return this.attributes.has(name) },
+    getAttribute(name) { return this.attributes.has(name) ? this.attributes.get(name) : null },
+    setAttribute(name, value) { this.attributes.set(name, String(value)) },
+    removeAttribute(name) { this.attributes.delete(name) },
+  }
+
+  assert.equal(applySettingsNavIcon(mobileSidebarButton, () => 'IM 助理'), true, '侧边栏按钮即使位于移动端 dialog 抽屉下也必须清除残留 marker')
+  assert.equal(mobileSidebarButton.hasAttribute('data-ima-nav-icon'), false)
+  assert.equal(applySettingsNavIcon(mobileSidebarButton, () => 'IM 助理'), false, '侧栏按钮不重复打 marker')
+  assert.equal(mobileSidebarButton.hasAttribute('data-ima-nav-icon'), false)
+
+  // 必须精确限定属性，不得无差别清空侧栏行的所有伪元素（保护侧栏拖拽线等自身样式）
+  assert.match(client, /\.dcu-sb-row\[\$\{NAV_ICON_MARKER\}\]::before\{content:none!important\}/)
+  assert.doesNotMatch(client, /\.dcu-sb-row::before\{content:none!important\}/, '不得包含无属性限定的侧栏行伪元素清空规则')
+
+  // 必须兼容 Alpha/新版的全屏快捷键设置面板选择器与固化 SVG 遮罩
+  assert.match(client, /\[data-shortcut-modal="settings"\] nav button/, '必须兼容宿主新版设置工作台选择器')
+  assert.match(client, /\.slots\.inject\("settings\.section\.icon"/, '必须通过 inject 声明式门控注册图标插槽')
+  assert.match(client, /specDynamic\("settings\.section\.icon"\)/, '必须具备图标插槽服务层先验门控')
+  assert.match(client, /ima-settings-nav-icon-style/, '必须具备独立导航图标样式表 ID 保障')
+  assert.match(client, /QUEUE_ICON_PATHS/, '必须具备固化的对话气泡矢量路径，杜绝空 mask')
+  assert.match(client, /QUEUE_ICON_MASK/, '样式表默认 mask 必须直接固化气泡 Data URL')
+})
+
+test('设置导航图标服务层门控：宿主声明插槽时不挂 DOM 观察器，未声明时挂载兜底', () => {
+  const client = readFileSync(new URL('../client.js', import.meta.url), 'utf8')
+  const start = client.indexOf('const NAV_ICON_MARKER')
+  const end = client.indexOf('function ImNavIcon', start)
+  assert.ok(start >= 0 && end > start, '必须能提取导航图标初始化闭包')
+  const code = client.slice(start, end)
+
+  const createHarness = (slotsSpec) => {
+    const tracker = { effectCount: 0, effectLabel: '' }
+    const ctx = {
+      slots: slotsSpec,
+      effect: (fn, label) => {
+        tracker.effectCount++
+        tracker.effectLabel = label
+      },
+    }
+    const document = {
+      getElementById: () => null,
+      createElement: () => ({ setAttribute() {} }),
+      head: { appendChild() {} },
+      querySelectorAll: () => [],
+      documentElement: {},
+    }
+    class MockMutationObserver {
+      observe() {}
+      disconnect() {}
+    }
+    const runner = new Function(
+      'ctx', 't', 'document', 'MutationObserver', 'queueMicrotask', 'tracker',
+      `${code}; return { hasIconSlot, tracker };`
+    )
+    return runner(ctx, key => key, document, MockMutationObserver, () => {}, tracker)
+  }
+
+  // 1. 老宿主（无 specDynamic，也无 spec）：探不到插槽，挂载 DOM 补丁
+  const oldHost1 = createHarness({})
+  assert.equal(oldHost1.hasIconSlot, false)
+  assert.equal(oldHost1.tracker.effectCount, 1, '老宿主下必须挂载 DOM 补丁 effect')
+  assert.equal(oldHost1.tracker.effectLabel, 'im-connect: settings nav icon')
+
+  // 2. 老宿主返回 null（防御性硬化测试）：仍然挂载 DOM 补丁
+  const oldHost2 = createHarness({
+    specDynamic: () => null,
+    spec: () => null,
+  })
+  assert.equal(oldHost2.hasIconSlot, false)
+  assert.equal(oldHost2.tracker.effectCount, 1, '返回 null 时也必须视为老宿主并挂载兜底')
+
+  // 3. 新宿主（真实公开面只有 spec，声明了 settings.section.icon）：不挂载 DOM 补丁
+  const newHost = createHarness({
+    spec: (name) => name === 'settings.section.icon' ? { kind: 'list' } : undefined,
+  })
+  assert.equal(newHost.hasIconSlot, true)
+  assert.equal(newHost.tracker.effectCount, 0, '新宿主声明插槽时坚决不挂载 DOM 观察器')
+
+  // 4. 向前兼容：将来若宿主把 specDynamic 提到公开面，也要识别
+  const newHostWide = createHarness({
+    specDynamic: (name) => name === 'settings.section.icon' ? { kind: 'list' } : undefined,
+  })
+  assert.equal(newHostWide.hasIconSlot, true)
+  assert.equal(newHostWide.tracker.effectCount, 0, 'specDynamic 形式命中也必须跳过 DOM 观察器')
+
+  // 5. 其它槽位有声明不等于本插件槽位有声明
+  const otherSlotOnly = createHarness({
+    spec: (name) => name === 'settings.section' ? { kind: 'list' } : undefined,
+  })
+  assert.equal(otherSlotOnly.hasIconSlot, false, '不得因为别的槽位存在就跳过图标兜底')
+  assert.equal(otherSlotOnly.tracker.effectCount, 1)
+})
+
+test('图标插槽注册随入口位置启停，声明撤销时自清理且注册失败不带崩宿主', () => {
+  const client = readFileSync(new URL('../client.js', import.meta.url), 'utf8')
+  const start = client.indexOf('function installSettingsIconSlot')
+  const end = client.indexOf('let unregSettings', start)
+  assert.ok(start >= 0 && end > start, '必须能提取图标插槽注册函数')
+  const factory = new Function('IM_LOCALE_NS', `${client.slice(start, end)}; return installSettingsIconSlot;`)('im-assistant')
+
+  const makeController = () => {
+    const state = { enabled: true }
+    const taps = new Set()
+    return {
+      state,
+      taps,
+      controller: {
+        isSettingsSectionEnabled: () => state.enabled,
+        onLocationChange(fn) {
+          taps.add(fn)
+          return () => { taps.delete(fn) }
+        },
+      },
+      fire() { for (const fn of [...taps]) fn() },
+    }
+  }
+
+  // 1. 声明后：注册；切 sidebar：注销；切回：重新注册；撤销声明：摘监听 + 注销
+  const registered = []
+  const disposed = []
+  let injectCallback = null
+  const ctx = {
+    slots: {
+      inject(name, callback) {
+        injectCallback = callback
+        return () => {}
+      },
+      register(options) {
+        registered.push(options)
+        return () => { disposed.push(options.id) }
+      },
+    },
+  }
+  const host = makeController()
+  factory(ctx, host.controller, () => null)
+  assert.equal(typeof injectCallback, 'function', '必须注册 settings.section.icon 的 inject 回调')
+  assert.equal(registered.length, 0, '槽位声明之前不得注册图标')
+
+  const dispose = injectCallback()
+  assert.equal(registered.length, 1, '槽位声明后必须注册图标')
+  assert.equal(registered[0].name, 'settings.section.icon')
+  assert.equal(registered[0].id, 'im-assistant', '注册 id 必须等于 settings.section 的 id')
+
+  host.state.enabled = false
+  host.fire()
+  assert.equal(disposed.length, 1, '入口位置改成仅侧栏时必须注销图标')
+
+  host.state.enabled = true
+  host.fire()
+  assert.equal(registered.length, 2, '切回设置入口时必须重新注册图标')
+
+  dispose()
+  assert.equal(host.taps.size, 0, '声明撤销时必须摘掉入口位置监听')
+  assert.equal(disposed.length, 2, '声明撤销时必须注销图标')
+
+  // 2. 注册抛错：必须被吞掉（不能带崩宿主 settings 壳的注册流程），且下次位置变化可重试
+  let attempts = 0
+  let injected = null
+  const ctxFailing = {
+    slots: {
+      inject(name, callback) { injected = callback },
+      register() {
+        attempts += 1
+        if (attempts === 1) throw new Error('duplicate id')
+        return () => {}
+      },
+    },
+  }
+  const host2 = makeController()
+  factory(ctxFailing, host2.controller, () => null)
+  const dispose2 = injected()
+  assert.equal(attempts, 1, '注册失败必须被吞掉而不是抛给宿主')
+  host2.state.enabled = false
+  host2.fire()
+  host2.state.enabled = true
+  host2.fire()
+  assert.equal(attempts, 2, '失败后必须在下次位置变化时重试注册')
+  dispose2()
 })
 
 test('设置页账号行和账号设置都能填写名称备注', () => {
@@ -883,6 +1168,139 @@ test('账号发送方式默认排队，可切换插话并按账号持久化，�
   assert.equal(untouched.account.sendMode, 'steer')
 })
 
+test('账号分段回复默认关闭，可开关并按账号持久化，省略字段保留', async t => {
+  const manager = makeManager(t)
+  manager.startOne = async () => undefined
+  const created = await manager.connect('qq', { appId: 'segmented-app', appSecret: 'segmented-secret' }, {
+    provider: 'segmented-provider',
+    model: 'segmented-model',
+    cwd: 'D:\\repo\\segmented',
+    permission: 'review',
+  })
+  assert.equal(created.ok, true, created.error)
+  assert.equal(accountOf(manager, created.accountId).segmentReplySupported, true, 'QQ 已开放分段回复')
+  assert.equal(accountOf(manager, created.accountId).segmentReply, false, '插件级默认关闭')
+
+  const enabled = await manager.updateAccount(created.accountId, { segmentReply: true })
+  assert.equal(enabled.ok, true)
+  assert.equal(enabled.account.segmentReply, true)
+  const persisted = JSON.parse(readFileSync(manager.file, 'utf8'))
+  assert.equal(persisted.channels[created.accountId].segmentReply, true)
+
+  // 省略字段的后续保存保留当前开关状态。
+  const untouched = await manager.updateAccount(created.accountId, { name: 'segmented-renamed' })
+  assert.equal(untouched.account.segmentReply, true)
+
+  const disabled = await manager.updateAccount(created.accountId, { segmentReply: false })
+  assert.equal(disabled.account.segmentReply, false)
+})
+
+test('分段间隔区间可按账号保存，非法值与颠倒的上下界被纠正', async t => {
+  const manager = makeManager(t)
+  manager.startOne = async () => undefined
+  const created = await manager.connect('telegram', { token: 'segment-gap-token' }, {
+    provider: 'segment-gap-provider',
+    model: 'segment-gap-model',
+    cwd: 'D:\\repo\\segment-gap',
+    permission: 'review',
+  })
+  assert.equal(created.ok, true, created.error)
+  assert.equal(accountOf(manager, created.accountId).segmentDelayMinSecs, 1, '插件默认下界 1 秒')
+  assert.equal(accountOf(manager, created.accountId).segmentDelayMaxSecs, 2, '插件默认上界 2 秒')
+
+  const saved = await manager.updateAccount(created.accountId, { segmentDelayMinSecs: 2, segmentDelayMaxSecs: 4 })
+  assert.equal(saved.ok, true)
+  assert.equal(saved.account.segmentDelayMinSecs, 2)
+  assert.equal(saved.account.segmentDelayMaxSecs, 4)
+  const persisted = JSON.parse(readFileSync(manager.file, 'utf8'))
+  assert.equal(persisted.channels[created.accountId].segmentDelayMaxSecs, 4)
+
+  // 上下界颠倒时自动对调，保证下界不大于上界。
+  const swapped = await manager.updateAccount(created.accountId, { segmentDelayMinSecs: 5, segmentDelayMaxSecs: 3 })
+  assert.equal(swapped.account.segmentDelayMinSecs, 3)
+  assert.equal(swapped.account.segmentDelayMaxSecs, 5)
+
+  // 越界值夹到 0–60 秒并取整。
+  const clamped = await manager.updateAccount(created.accountId, { segmentDelayMinSecs: -2, segmentDelayMaxSecs: 99 })
+  assert.equal(clamped.account.segmentDelayMinSecs, 0)
+  assert.equal(clamped.account.segmentDelayMaxSecs, 60)
+
+  // 省略字段的后续保存保留区间。
+  const untouched = await manager.updateAccount(created.accountId, { name: 'segment-gap-renamed' })
+  assert.equal(untouched.account.segmentDelayMinSecs, 0)
+  assert.equal(untouched.account.segmentDelayMaxSecs, 60)
+})
+
+test('账号空闲新开会话阈值可配置与持久化，缺省为 0（关闭）', async t => {
+  const manager = makeManager(t)
+  manager.startOne = async () => undefined
+  const created = await manager.connect('telegram', { token: 'idle-account-token' }, {
+    provider: 'idle-provider',
+    model: 'idle-model',
+    cwd: 'D:\
+epo\\idle-test',
+    permission: 'review',
+  })
+  assert.equal(created.ok, true, created.error)
+  assert.equal(accountOf(manager, created.accountId).sessionIdleMinutes, 0, '账号未显式指定时默认关闭（0）')
+
+  // 账号单独修改为 120 分钟
+  const updated = await manager.updateAccount(created.accountId, { sessionIdleMinutes: 120 })
+  assert.equal(updated.ok, true)
+  assert.equal(updated.account.sessionIdleMinutes, 120)
+  const persisted = JSON.parse(readFileSync(manager.file, 'utf8'))
+  assert.equal(persisted.channels[created.accountId].sessionIdleMinutes, 120)
+
+  // 账号修改为 0（关闭）
+  const disabled = await manager.updateAccount(created.accountId, { sessionIdleMinutes: 0 })
+  assert.equal(disabled.ok, true)
+  assert.equal(disabled.account.sessionIdleMinutes, 0)
+
+  // 负数与非法值纠正为 0
+  const clamped = await manager.updateAccount(created.accountId, { sessionIdleMinutes: -10 })
+  assert.equal(clamped.account.sessionIdleMinutes, 0)
+
+  // 只修改其他属性时保留原 sessionIdleMinutes
+  const renamed = await manager.updateAccount(created.accountId, { name: 'idle-renamed' })
+  assert.equal(renamed.account.sessionIdleMinutes, 0)
+})
+
+test('插件级分段回复作为账号默认值，账号可单独关闭', async t => {
+  const manager = makeManager(t, {}, { segmentReply: true })
+  manager.startOne = async () => undefined
+  const created = await manager.connect('qq', { appId: 'segmented-default-app', appSecret: 'segmented-default-secret' }, {
+    provider: 'segmented-default-provider',
+    model: 'segmented-default-model',
+    cwd: 'D:\\repo\\segmented-default',
+    permission: 'review',
+  })
+  assert.equal(created.ok, true, created.error)
+  assert.equal(accountOf(manager, created.accountId).segmentReply, true)
+  const disabled = await manager.updateAccount(created.accountId, { segmentReply: false })
+  assert.equal(disabled.account.segmentReply, false)
+})
+
+test('未开放分段回复的渠道不展示开关，也不保存为开启', async t => {
+  const manager = makeManager(t, {}, { segmentReply: true })
+  manager.startOne = async () => undefined
+  const created = await manager.connect('telegram', { token: 'segment-unsupported-token' }, {
+    provider: 'segment-unsupported-provider',
+    model: 'segment-unsupported-model',
+    cwd: 'D:\\repo\\segment-unsupported',
+    permission: 'review',
+  })
+  assert.equal(created.ok, true, created.error)
+  const account = accountOf(manager, created.accountId)
+  assert.equal(account.segmentReplySupported, false)
+  assert.equal(account.segmentReply, false, '插件级默认也不会落到未验证渠道上')
+
+  const saved = await manager.updateAccount(created.accountId, { segmentReply: true })
+  assert.equal(saved.ok, true)
+  assert.equal(saved.account.segmentReply, false)
+  const persisted = JSON.parse(readFileSync(manager.file, 'utf8'))
+  assert.equal(persisted.channels[created.accountId].segmentReply, false)
+})
+
 test('绑定时携带的发送方式随账号保存，只修改发送方式不重载会话', async t => {
   const manager = makeManager(t)
   manager.startOne = async () => undefined
@@ -921,4 +1339,40 @@ test('发送方式选择器有双语词条，保存请求带上所选值', () =>
   assert.match(client, /sendMode: next\.sendMode,/)
   assert.match(client, /account\.privateAccess, account\.sendMode,/)
   assert.match(client, /sendMode: "queue",/)
+})
+
+test('空闲新开会话选项放置在发送方式字段之后，具备预设与Tooltip提示', () => {
+  const client = readFileSync(new URL('../client.js', import.meta.url), 'utf8')
+  assert.match(client, /"account\.sessionIdle": "空闲新开会话"/)
+  assert.match(client, /"account\.sessionIdle": "Idle session rotation"/)
+  assert.match(client, /"account\.sessionIdleOff": "关闭（保持原会话）"/)
+  assert.match(client, /"account\.sessionIdleOff": "Disabled \(keep session\)"/)
+  assert.match(client, /"account\.sessionIdleNote": "距上一条消息超过该时间后再收到新消息/)
+  assert.match(client, /"account\.sessionIdleNote": "Start a new session when the next message arrives/)
+  // 严格校验字段排布顺序：sendMode 之后紧接着是 sessionIdle
+  assert.match(client, /field\("sendMode"[\s\S]*?\)\),\s*field\("sessionIdle"/)
+  assert.match(client, /field\("sessionIdle", sessionIdleLabel, h\(Select, \{/)
+  assert.match(client, /h\(HostTooltip,\s*\{\s*label:\s*sessionIdleTip,\s*portal:\s*true/)
+  assert.match(client, /onChange: \(next\) => update\(\{ sessionIdleMinutes: Number\(next\) \}\)/)
+  assert.match(client, /sessionIdleMinutes: Number\.isFinite\(next\.sessionIdleMinutes\)/)
+})
+
+test('分段回复选择器使用 Select，首选项为「完整发送」，映射布尔状态', () => {
+  const client = readFileSync(new URL('../client.js', import.meta.url), 'utf8')
+  assert.match(client, /"account\.segmentReply": "分段回复"/)
+  assert.match(client, /"account\.segmentReply": "Segmented replies"/)
+  assert.match(client, /"account\.segmentFull": "完整发送"/)
+  assert.match(client, /"account\.segmentSplit": "分段发送"/)
+  assert.match(client, /"account\.segmentFull": "Send as whole"/)
+  assert.match(client, /"account\.segmentSplit": "Send in segments"/)
+  assert.match(client, /field\("sendMode"[\s\S]*?\)\),\s*segmentSupported && field\("segmentReply"/)
+  assert.match(client, /field\("segmentReply", segmentReplyLabel, h\(Select, \{/)
+  assert.match(client, /h\(HostTooltip,\s*\{\s*label:\s*segmentReplyTip,\s*portal:\s*true/)
+  assert.match(client, /IconInfoOutline/)
+  assert.match(client, /t\("account\.segmentReplyNote"\)/)
+  assert.doesNotMatch(client, /className: "ima-picker-note" \}, t\("account\.segmentReplyNote"\)/)
+  assert.match(client, /value: segmentReply \? "segmented" : "full"/)
+  assert.match(client, /\{ value: "full", label: t\("account\.segmentFull"\) \}/)
+  assert.match(client, /\{ value: "segmented", label: t\("account\.segmentSplit"\) \}/)
+  assert.match(client, /onChange: \(next\) => update\(\{ segmentReply: next === "segmented" \}\)/)
 })

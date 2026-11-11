@@ -5,7 +5,7 @@ import test from 'node:test'
 import { readFileSync } from 'node:fs'
 import { fileURLToPath } from 'node:url'
 import { IDENTITY, renameClientBundle } from '../scripts/fork-identity.mjs'
-import { API_BASE, API_PREFIX, EFFECT_PREFIX, PACKAGE_NAME, PLUGIN_NAME, STATE_DIR, UPDATE_ENDPOINT } from '../lib/identity.js'
+import { API_BASE, API_PREFIX, EFFECT_PREFIX, PACKAGE_NAME, PLUGIN_NAME, STATE_DIR } from '../lib/identity.js'
 
 const root = fileURLToPath(new URL('..', import.meta.url))
 const read = (name) => readFileSync(new URL(`../${name}`, import.meta.url), 'utf8')
@@ -15,7 +15,6 @@ test('服务端常量与构建脚本使用同一组身份', () => {
     { packageName: PACKAGE_NAME, pluginName: PLUGIN_NAME, stateDir: STATE_DIR, apiBase: API_BASE, apiPrefix: API_PREFIX, effectPrefix: EFFECT_PREFIX },
     IDENTITY,
   )
-  assert.equal(UPDATE_ENDPOINT, `/api/michengai/${PACKAGE_NAME}/update`)
 })
 
 test('包名、插件名与 profile 补丁三处一致，且不与上游重名', () => {
@@ -42,7 +41,7 @@ test('客户端产物改写成 fork 身份，加载器 id、API 前缀、语言�
   assert.ok(client.includes('id: "im-assistant-fork",'))
   assert.ok(client.includes('id: "im-connect-channels-fork",'))
   assert.ok(client.includes('id: "channels-fork",'))
-  for (const forbidden of ['"@michengai/dsh-im-connect"', '"/api/dsh-im-connect"', 'const IM_LOCALE_NS = "im-connect";', 'id: "im-assistant",']) {
+  for (const forbidden of ['"@michengai/dsh-im-connect"', '"/api/dsh-im-connect"', '"/api/michengai/dsh-im-connect"', 'const IM_LOCALE_NS = "im-connect";', 'id: "im-assistant",']) {
     assert.ok(!client.includes(forbidden), `客户端仍残留上游标识：${forbidden}`)
   }
 })
@@ -57,16 +56,16 @@ test('身份改写遇到上游锚点变化会明确报错，而不是产出半�
   assert.throws(() => renameClientBundle('const x = 1'), /client\.js 身份改写失败/)
   const warnings = []
   const renamed = renameClientBundle(
-    'id: "@michengai/dsh-im-connect"; const API_BASE = "/api/dsh-im-connect"; '
+    'id: "@michengai/dsh-im-connect"; const API_BASE = "/api/michengai/dsh-im-connect"; '
     + 'const IM_LOCALE_NS = "im-connect"; id: "im-assistant",; id: "im-connect-channels",; '
     + 'id: "im-connect-session-channel",; item.id === "im-connect"; id: "im-connect",\n            order: 20,; '
     + 'item.id === "channels"; id: "channels",\n              label: t("rail.channels"),; '
-    + '"/api/michengai/dsh-im-connect/update"; "dsh-im-connect:x"; "dsh-im-connect.y"; [dsh-im-connect]; '
+    + '"dsh-im-connect:x"; "dsh-im-connect.y"; [dsh-im-connect]; '
     + 'https://github.com/MichengAI/dsh-im-connect/issues; https://github.com/MichengAI/dsh-im-connect',
     { onWarning: (message) => warnings.push(message) },
   )
   assert.ok(renamed.includes('id: "dsh-im-connect-fork"'))
   assert.ok(renamed.includes('https://github.com/WayneFerdon/dsh-im-connect/issues'))
   assert.ok(!renamed.includes('https://github.com/MichengAI/dsh-im-connect'))
-  assert.equal(warnings.length, 2, '两条可选文案未命中只应告警')
+  assert.equal(warnings.length, 4, '四条可选文案（设置页标签/标题）未命中只应告警')
 })

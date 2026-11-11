@@ -1,5 +1,7 @@
 import { DeferredDelivery, DeliveryRejected, DeliveryUnavailable, type DeferredEntry } from './deferred-delivery.js'
+import { ChoiceSendError } from './choice-delivery.js'
 import { sleepWithSignal } from './abort.js'
+import { ThinkingDisplayTracker, normalizeThinkingDisplay, type ThinkingDisplayTarget } from './thinking-display.js'
 import { assistantText } from './assistant-text.js'
 import { readDeliveryHistory } from './delivery-history.js'
 import { FileInputError, filePromptParts } from './file-input.js'
@@ -23,6 +25,16 @@ import { TopicTitleStore, clampTopicName, type TopicMode } from './topic-title.j
 import { type ChatKind } from './session-id.js'
 import { decideAccess } from './access.js'
 import { splitText } from './split.js'
+import { describeToolCall, formatThinkingChars, formatToolDuration } from './status-line.js'
+import { channelSupportsSegmentReply } from '../channels/meta.js'
+import {
+  DEFAULT_SEGMENT_DELAY_MAX_SECS,
+  DEFAULT_SEGMENT_DELAY_MIN_SECS,
+  DEFAULT_SEGMENT_MARKER,
+  randomSegmentDelay,
+  segmentInstruction,
+  splitSegments,
+} from './segments.js'
 import { ReplyStreamHub, isAssistantTextDelta } from './reply-stream.js'
 import { SessionNotifier, shortSessionId, type NotifyControl, type NotifyEvents, type ResolvedNotifyTarget } from './session-notify.js'
 import {
@@ -42,6 +54,32 @@ const SEND_RETRY_DELAYS_MS = [0, 1_000, 3_000, 8_000, 20_000] as const
  * 退避是按分片走的，没有这个上限时一条多分片回复能把回合拖到几分钟。
  */
 const SEND_RETRY_BUDGET_MS = 30_000
+
+/** 空闲阈值写进提示语：整小时按小时说，零头按分钟说。 */
+function formatIdleLimit(ms: number): string {
+  return ms >= 3_600_000 && ms % 3_600_000 === 0
+    ? replyText('{0} 小时', String(Math.round(ms / 3_600_000)))
+    : replyText('{0} 分钟', String(Math.max(1, Math.round(ms / 60_000))))
+}
+
+/** 一次工具调用的进度记录，结果事件按 callId 回写同一步的摘要与耗时。 */
+interface ToolStatusCall {
+  step: number
+  name: string
+  detail: string
+  at: number
+  bodyStarted?: boolean
+}
+
+/** 每个聊天当前回合的中间态：思考字数、已展示字数、工具步数、正文是否已开流。 */
+interface StreamHint {
+  reasoning: number
+  shown: number
+  tools: number
+  text: boolean
+  tool?: ToolStatusCall
+  calls?: Map<string, ToolStatusCall>
+}
 
 /** 一次回复投递的收口状态，由 {@link Gateway.deliver} 就地填写。 */
 export interface DeliveryOutcome {
@@ -103,6 +141,9 @@ interface LegacyUserQuestionService {
 interface InteractionDeliveryResult {
   status: 'delivered' | 'failed' | 'aborted'
   deliveredAny: boolean
+  retrySafe?: boolean
+  /** 失败时若平台要求等待，整条重试只会再次撞冷却。 */
+  retryAfterMs?: number
 }
 
 const USER_QUESTION_WRAPPER = Symbol('dsh-im-connect.user-question-wrapper')
@@ -210,6 +251,11 @@ export class ImEngine {
   private readonly queues = new Map<string, Promise<void>>()
   private readonly interactionQueues = new Map<string, Promise<void>>()
   private readonly streams = new ReplyStreamHub()
+  private readonly thinking = new ThinkingDisplayTracker(error => {
+    this.log(`[im-thinking] 思考过程投递失败: ${error instanceof Error ? error.name : 'Error'}`)
+  })
+  /** 每个聊天当前回合的中间态计数：思考字数、工具步数、正文是否已开流。 */
+  private readonly streamHints = new Map<string, StreamHint>()
   private readonly disposeEvents: Array<() => void> = []
   private readonly wrappedUserQuestionServices = new WeakSet<object>()
   private legacyServiceTimer?: NodeJS.Timeout
@@ -234,6 +280,10 @@ export class ImEngine {
   private readonly notifyControl?: NotifyControl
   /** 子 Agent 监听开关；给函数时每次判定都重读，`/notify subagent on` 改完立即生效。 */
   private readonly notifyIncludeSubagent?: boolean | (() => boolean)
+  /** 通知目标解析：bridge 的「网页先答」收口要在原推送目标上补一句已结算。 */
+  private readonly notifyResolve?: () => ResolvedNotifyTarget | undefined
+  // Host observers are fire-and-forget: final delivery must finish before turn cleanup.
+  private readonly replyFinalization = new KeyedSerialQueue()
 
   /**
    * @param sendRetryDelaysMs 分片发送退避表；测试可传 `[0]` 关闭等待。
@@ -256,6 +306,7 @@ export class ImEngine {
   ) {
     this.topicTitles = new TopicTitleStore(topicTitleFile)
     this.notifyControl = notify?.control
+    this.notifyResolve = notify ? () => notify.resolveTarget() : undefined
     this.notifyIncludeSubagent = notify?.includeSubagent
     if (notify) {
       this.notifier = new SessionNotifier({
@@ -285,7 +336,10 @@ export class ImEngine {
     this.choices = new ChoiceStore(log)
     // DSH 的真实 agents 类型比路由器所需的最小会话契约更严格，在此处完成边界适配。
     this.router = new SessionRouter(ctx as unknown as ConstructorParameters<typeof SessionRouter>[0], store, config, log, resolveConfig, {
-      onDeliveryStopped: binding => this.streams.reset(`${binding.channelId}:${binding.chatId}`, binding.sessionId),
+      onDeliveryStopped: binding => {
+        this.streams.reset(`${binding.channelId}:${binding.chatId}`, binding.sessionId)
+        this.thinking.cancelSession(binding.sessionId)
+      },
     })
     this.fileDelivery = new FileDelivery(ctx as unknown as { get(name: string): unknown }, log)
     this.chatCommands = new ChatCommands(ctx as unknown as { get(name: string): unknown }, this.router, id => this.questions.has(id) || this.broker.has(id), (id, msg) => { if (msg.userId) this.sessionActors.set(id, msg.userId) }, (channel, msg, text, choices, session, allowNumber = true) => this.choices.show(channel, msg, text, choices, session, undefined,
@@ -330,7 +384,9 @@ export class ImEngine {
       this.disposeEvents.push(on('agent/assistant-stream', (...args: unknown[]) => {
         this.guard('agent/assistant-stream', () => {
           const payload = args[0] as { agent?: { session?: { id?: string } }; frame?: { type?: string; chunk?: { type?: string; text?: string } } } | undefined
-          if (!payload?.agent?.session?.id || payload.frame?.type !== 'chunk' || !isAssistantTextDelta(payload.frame.chunk)) return
+          const chunk = payload?.frame?.chunk
+          if (!payload?.agent?.session?.id || payload.frame?.type !== 'chunk'
+            || !(isAssistantTextDelta(chunk) || (chunk?.type === 'reasoning-delta' && typeof chunk.text === 'string' && chunk.text.length > 0))) return
           return this.onSessionEvent(payload.agent.session, { type: 'assistant/chunk', data: { chunk: payload.frame.chunk } })
         })
       }, { global: true }))
@@ -360,13 +416,12 @@ export class ImEngine {
           return next()
         })
       }, { global: true, prepend: true }))
+      // 提问通路不同：`throw` 是它对宿主的正式回答（「无法在当前聊天展示这个问题」），
+      // 兜底成 next() 会把控制流吞掉——上游测试「结构化问题提示发送失败时直接报错」盯的正是这条。
       this.disposeEvents.push(on('user-questions/request', (...args: unknown[]) => {
         const req = args[0] as UserQuestionRequestLike
         const next = args[1] as () => Promise<UserQuestionAnswer>
-        return this.onUserQuestions(req, next).catch((error: unknown) => {
-          this.logHookFailure('user-questions/request', error)
-          return next()
-        })
+        return this.onUserQuestions(req, next)
       }, { global: true, prepend: true }))
       this.disposeEvents.push(on('internal/service', (...args: unknown[]) => {
         this.guard('internal/service', () => {
@@ -459,6 +514,7 @@ export class ImEngine {
 
   dispose(): void {
     this.disposed = true
+    this.thinking.dispose()
     this.notifier?.dispose()
     if (this.deferredTimer) clearInterval(this.deferredTimer)
     this.recoveryScope.abort()
@@ -501,6 +557,7 @@ export class ImEngine {
   }
 
   private cancelSessionInteractions(sessionId: string, reason?: unknown): void {
+    this.thinking.cancelSession(sessionId)
     this.progress.cancel(undefined, sessionId)
     this.deferred.release(sessionId)
     this.observedTurns.delete(sessionId)
@@ -592,6 +649,7 @@ export class ImEngine {
           return
         }
         const reply = await this.handleCommand(channel, msg)
+        this.router.touch(channel.id, kind, msg.chatId)
         if (reply) await this.deliver(channel, msg.chatId, reply)
         return
       }
@@ -855,6 +913,38 @@ export class ImEngine {
     return messages
   }
 
+  /**
+   * 距上一条消息超过阈值时换会话：隔了很久回来，通常不是同一件事。
+   *
+   * 旧会话仍在运行时不换，避免把长任务的补充指令切进新上下文；换完在聊天里说明一次，
+   * 旧会话仍可用 `/sessions` 找回。
+   */
+  private async rotateIdleSession(channel: ChannelAdapter, kind: ChatKind, msg: ImMessage, title: string, limitMs: number): Promise<void> {
+    const previous = this.router.lookup(channel.id, kind, msg.chatId)
+    if (!previous || this.router.idleMs(channel.id, kind, msg.chatId) <= limitMs) return
+    if (await this.sessionRunning(previous.sessionId)) return
+    const rotated = await this.router.rotateIfIdle(channel.id, kind, msg.chatId, title, limitMs)
+    if (!rotated) return
+    this.log(`[${channel.id}] 空闲超过 ${formatIdleLimit(limitMs)}，已开启新会话`)
+    await this.deliver(channel, msg.chatId, replyText('距上一条消息已超过 {0}，已开启新会话；旧会话可用 /sessions 找回。', formatIdleLimit(limitMs)))
+  }
+
+  /** 会话是否仍在运行；查不到状态时按运行中处理，宁可延续上下文也不切断任务。 */
+  private async sessionRunning(sessionId: string): Promise<boolean> {
+    try {
+      const controller = this.ctx.get('sessionController') as
+        | { list?: (request: object) => Promise<{ items?: Array<{ sessionId?: string; running?: boolean }> }> }
+        | undefined
+      const rows = await controller?.list?.({})
+      if (!rows?.items) return true
+      const row = rows.items.find(item => item.sessionId === sessionId)
+      return row ? row.running !== false : false
+    } catch (error) {
+      this.log(`[router] 无法确认 ${sessionId} 是否在运行，保留原会话: ${error instanceof Error ? error.message : String(error)}`)
+      return true
+    }
+  }
+
   private async inject(channel: ChannelAdapter, msg: ImMessage, sources: ImMessage[] = [msg]): Promise<void> {
     if (this.disposed || this.channels.get(channel.id) !== channel) return
     let scope = this.inputScopes.get(channel.id)
@@ -871,7 +961,10 @@ export class ImEngine {
       const kind: ChatKind = msg.kind === 'group' ? 'group' : 'dm'
       const initialTitle = initialSessionTitle(msg.text) || initialSessionTitle(msg.media?.find(item => item.name)?.name || '')
       const title = initialTitle || msg.username || msg.chatId
+      const idleLimitMs = Math.max(0, (this.resolveConfig(channel.id).sessionIdleMinutes ?? 0) * 60_000)
+      if (idleLimitMs > 0 && !signal.aborted) await this.rotateIdleSession(channel, kind, msg, title, idleLimitMs)
       const binding = await this.router.getOrCreate(channel.id, kind, msg.chatId, title)
+      this.router.touch(channel.id, kind, msg.chatId)
       if (initialTitle) this.router.setTitle(binding.sessionId, initialTitle, 'message')
       const content: Array<Record<string, unknown>> = []
       if (msg.text.trim()) content.push({ type: 'text', text: msg.text.trim() })
@@ -922,6 +1015,7 @@ export class ImEngine {
   }
 
   private cancelInputs(channelId: string): void {
+    this.thinking.cancelChannel(channelId)
     if (!this.disposed) this.deferred.block(channelId)
     this.choices.clear(channelId)
     this.progress.cancel(channelId)
@@ -1024,40 +1118,27 @@ export class ImEngine {
     const currentContract = req.agent !== undefined
     const rawSessionId = req.agent?.session?.id ?? req.agent?.id ?? req.session?.id
     const sessionId = rawSessionId ? String(rawSessionId) : ''
-    // 非 IM 会话：把决定权也接到 IM 上（通知带按钮），按钮挂不上才退回原来的纯提醒。
+    // 非 IM 会话：fork 的桥接——通知挂按钮、原生提示并行，谁先答算谁（见 bridgeRemoteApproval）。
     if (!sessionId || !this.router.bindingForSession(sessionId)) {
       return await this.bridgeRemoteApproval(req, sessionId, next, currentContract)
     }
+    // IM 绑定会话：与上游同一语义——提示只在 IM 里出，投递不出去就拒绝，
+    // 不再把宿主的原生提示放出来并行（上游 v1.0.19 起有整套交付守护测试盯着这条）。
+    const refused = currentContract ? 'rejected' : { behavior: 'reject' as const }
     const cancelled = currentContract ? 'cancelled' : { behavior: 'reject' as const }
     if (req.signal?.aborted) return cancelled
-
-    /**
-     * 原生提示与 IM 提示并行，谁先给出结论就用谁。
-     *
-     * 上游是 prepend + 不调 `next()`：网页上的审批弹窗被整个吞掉，人坐在电脑前看不到。
-     * 这里与 tlnotify 一致——先把宿主自己的提示放出来，IM 只是第二条通路；IM 先答时
-     * 用 `holdRemoteSignal` 撤掉原生提示，避免两处都挂着一个已经结算的请求。
-     */
-    const hostSignal = req.signal
-    const releaseHostPrompt = holdRemoteSignal(req)
-    const hostSettled = Promise.resolve().then(() => next()).then(value => ({ from: 'host' as const, value }))
-    // IM 先答时没人再等宿主那条 promise：提前吞掉拒绝，避免 unhandledRejection。
-    hostSettled.catch(() => undefined)
-    const hostValue = () => hostSettled.then((result) => result.value)
-
-    const task = async (): Promise<unknown> => {
+    return await this.runInteraction(sessionId, async () => {
       if (this.disposed || req.signal?.aborted) return cancelled
       const binding = this.router.bindingForSession(sessionId)
       const channel = binding ? this.channels.get(binding.channelId) : undefined
-      // IM 通路中途消失（解绑、渠道停用）：完全交给原生提示。
-      if (!binding || !channel) return await hostValue()
+      if (!binding || !channel) return refused
       // 只记录真实发言人；不能拿 chatId 冒充用户，否则群聊会把发起者判成外人。
       const knownActor = this.sessionActors.get(sessionId)
         ?? this.chatActors.get(`${binding.channelId}:${binding.kind}:${binding.chatId}`)
       if (knownActor) this.sessionActors.set(sessionId, knownActor)
       const prompt = await withReplyLocale(this.ctx, () => this.approvalPrompt(req))
       const wait = this.broker.wait(sessionId, APPROVAL_WAIT_MS, req.signal)
-      if (!wait) return await hostValue()
+      if (!wait) return refused
       const ticket = this.broker.token(sessionId)
       const delivery = await this.retryInteraction(channel, () => this.deliverInteraction(channel, binding.chatId, prompt, req.signal, {
         sessionId, message: { chatId: binding.chatId, userId: knownActor ?? binding.chatId, kind: binding.kind, text: '', messageId: this.interactionMessageIds.get(sessionId) },
@@ -1071,44 +1152,21 @@ export class ImEngine {
       }
       if (delivery.status === 'failed') {
         this.broker.cancel(sessionId)
-        return await hostValue()
+        return refused
       }
       this.broker.activate(sessionId)
-      const winner = await Promise.race([
-        hostSettled,
-        wait.then(verdict => ({ from: 'im' as const, verdict })),
-      ])
-      if (winner.from === 'host') {
-        // 网页上已经答了：把 IM 里挂着的提示收掉，别让两处都在等同一个请求。
-        this.broker.cancel(sessionId)
-        if (delivery.deliveredAny) await this.announceSettledInWeb(channel, binding.chatId, '审批')
-        return winner.value
+      const verdict = await wait
+      if (req.signal?.aborted) {
+        if (delivery.deliveredAny) await this.announceInteractionCancelled(channel, binding.chatId, '审批')
+        return cancelled
       }
-      if (winner.verdict === 'allow') {
-        releaseHostPrompt()
-        return currentContract ? 'allowed-once' : { behavior: 'allow' }
+      if (verdict === 'allow') return currentContract ? 'allowed-once' : { behavior: 'allow' }
+      if (verdict === 'reject') return currentContract ? 'rejected' : { behavior: 'reject' }
+      if (verdict === 'timeout' && delivery.deliveredAny && !this.disposed) {
+        await this.announceApprovalTimedOut(channel, binding.chatId)
       }
-      if (winner.verdict === 'reject') {
-        releaseHostPrompt()
-        return currentContract ? 'rejected' : { behavior: 'reject' }
-      }
-      if (winner.verdict === 'timeout') {
-        // 超时只是不再收 IM 回答；原生提示还在，继续等它。
-        if (delivery.deliveredAny && !this.disposed) await this.announceApprovalTimedOut(channel, binding.chatId)
-        return await hostValue()
-      }
-      // 其余（undefined）＝ IM 等待被取消：渠道重载、会话销毁或请求被中止。
-      // 整个审批作废，原生提示也一并撤掉。
-      releaseHostPrompt()
       return cancelled
-    }
-
-    try {
-      return await this.runInteraction(sessionId, task, hostSignal, () => cancelled)
-    } finally {
-      // 还原 signal：request 对象可能被调用方复用，不能把这一次的控制器留在上面。
-      try { req.signal = hostSignal } catch { /* 只读字段，本来就没换成功 */ }
-    }
+    }, req.signal, () => cancelled)
   }
 
   /**
@@ -1159,6 +1217,12 @@ export class ImEngine {
       ])
       if (winner.from === 'host') {
         this.broker.cancel(sessionId)
+        // 网页上先答了：QQ 里那张按钮卡片还挂着，补一句已结算，别让人白点。
+        if (delivered) {
+          const resolved = this.notifyResolve?.()
+          const target = resolved?.target
+          if (target && resolved.channel) await this.announceSettledInWeb(resolved.channel, target.chatId, '审批').catch(() => undefined)
+        }
         return winner.value
       }
       if (winner.verdict === 'allow') {
@@ -1438,35 +1502,96 @@ export class ImEngine {
     // 非 IM 会话的动态在这里收口；已有 IM 绑定的会话继续走下面的被动回复。
     this.notifier?.observe(session, event)
     if (event.type === 'turn/start' && Number.isSafeInteger(event.data?.turn)) {
-      if (this.observedTurns.size >= 1024) this.observedTurns.delete(this.observedTurns.keys().next().value!)
-      this.observedTurns.set(id, event.data.turn)
+      const previous = this.observedTurns.get(id)
+      if (previous === undefined || event.data.turn >= previous) {
+        if (this.observedTurns.size >= 1024) this.observedTurns.delete(this.observedTurns.keys().next().value!)
+        this.observedTurns.set(id, event.data.turn)
+      }
     }
     if (event.type === 'user/message' && this.observedTurns.has(id)) this.deferred.claim(id, this.observedTurns.get(id)!, event.data?.source?.rpcId ?? event.data?.id ?? '')
     const turn = event.data?.turn ?? this.observedTurns.get(id)
-    if (['assistant/chunk', 'assistant/message', 'turn/end'].includes(event.type ?? '') && this.deferred.coldTurn(id, turn)) return Promise.resolve()
-    const tracked = this.deferred.turnEntries(id, turn)
     const binding = this.router.bindingForSession(id)
     const channel = binding && this.channels.get(binding.channelId)
+    // 中间态按回合清零：冷回合和被准入拦下的回合都走不到 turn/end 里的清理，
+    // 上一回合的思考字数会让新回合的首个「思考中」迟迟不出现。
+    if (event.type === 'turn/start' && binding) this.streamHints.delete(`${binding.channelId}:${binding.chatId}`)
+    const statusEvent = !!channel?.beginReply && channel.replyStatus === true && ['tool/call', 'tool/result'].includes(event.type ?? '')
+    const deliveryEvent = statusEvent || ['assistant/chunk', 'assistant/message', 'turn/end'].includes(event.type ?? '')
+    if (deliveryEvent && this.deferred.coldTurn(id, turn)) {
+      this.thinking.cancelTurn(id, turn)
+      return Promise.resolve()
+    }
+    const tracked = this.deferred.turnEntries(id, turn)
     const unavailable = !!channel?.canDeliverDeferred && !channel.canDeliverDeferred()
     const invalid = tracked.some(entry => entry.status === 'blocked' || !this.validDelivery(entry))
     if (invalid) for (const entry of tracked) if (entry.status !== 'sent') this.deferred.patch(entry.id, { status: 'blocked' })
-    const skip = (unavailable || invalid) && ['assistant/chunk', 'assistant/message', 'turn/end'].includes(event.type ?? '')
+    const skip = (unavailable || invalid) && deliveryEvent
+    if (skip) this.thinking.cancelTurn(id, turn)
+    if (!binding || !channel || this.router.isMuted(id)) this.thinking.cancelSession(id)
+    if (skip && statusEvent && binding) this.streams.discard(`${binding.channelId}:${binding.chatId}`, id)
     const trackedEnd = event.type === 'turn/end' && this.progress.hasTurn(id, event.data?.turn)
-    this.progress.event(id, event)
+    // Register the optional thinking final before progress closes its delivery list.
+    // Otherwise normal settlement makes the still-pending final look like a cold turn.
+    if (event.type !== 'turn/end') this.progress.event(id, event)
     const outcome: DeliveryOutcome = { ok: !skip, content: false }
-    const work = skip ? Promise.resolve() : this.processSessionEvent(session, event, outcome, trackedEnd)
+    const deferEnd = event.type === 'turn/end' && this.replyFinalization.keys().includes(id)
+    const process = () => skip ? Promise.resolve() : this.processSessionEvent(session, event, outcome, trackedEnd)
+    let work: Promise<void>
+    if (event.type === 'assistant/message') {
+      // Start now, registering content before a synchronous turn/end; queue only its barrier.
+      const delivery = process()
+      // Observe rejection immediately, even when a previous finalization is still pending.
+      void delivery.catch(() => undefined)
+      work = this.replyFinalization.run(id, () => delivery)
+    } else if (event.type === 'turn/end') {
+      work = this.replyFinalization.run(id, () => {
+        const currentTurn = this.observedTurns.get(id)
+        // A queued old cleanup must not discard a newer turn's stream or thinking display.
+        const newerTurn = turn !== undefined && currentTurn !== undefined && currentTurn > turn
+        const ending = newerTurn ? Promise.resolve() : process()
+        // process() synchronously registers thinking-final delivery before closing progress.
+        this.progress.event(id, event)
+        return ending
+      })
+    } else {
+      work = process()
+    }
     if (event.type === 'assistant/message' && event.surfaceOp === 'append') {
       this.progress.delivery(id, event.data?.turn, work.then(
         () => !outcome.ok ? (outcome.definite ? 'rejected' as const : false) : outcome.content ? true : undefined,
         () => false,
       ))
     }
-    return work.catch(error => { this.log(`[im-progress] 会话回复失败: ${error instanceof Error ? error.name : 'Error'}`) })
+    const handled = work.catch(error => { this.log(`[im-progress] 会话回复失败: ${error instanceof Error ? error.name : 'Error'}`) })
+    // Delivery owns settlement; never hold the event producer behind a slow platform request.
+    return deferEnd ? Promise.resolve() : handled
+  }
+
+  /** 取流后因会话失效等原因放弃收口时，清掉只有状态、没有正文的占位。 */
+  private async discardEmptyTake(taken: { stream?: { discard?(): Promise<void> }; text: string }): Promise<void> {
+    if (taken.stream && !taken.text) await taken.stream.discard?.().catch(() => undefined)
   }
 
   private async processSessionEvent(
     session: DeliverySession,
-    event: { type?: string; data?: { message?: { content?: Array<{ type?: string; text?: string }> }; chunk?: { type?: string; text?: string } } },
+    event: {
+      type?: string
+      time?: number
+      data?: {
+        turn?: number
+        message?: { content?: Array<{ type?: string; text?: string }>; toolCallId?: string; isError?: boolean }
+        chunk?: { type?: string; text?: string }
+        /** tool/call：工具名、原始参数，以及宿主给的步骤号（同一步的并发调用共用一个步骤号）。 */
+        name?: string
+        arguments?: unknown
+        callId?: string
+        step?: number
+        /** tool/result：配对键有时在 data.toolCallId，有时在 data.message.toolCallId。 */
+        toolCallId?: string
+        error?: unknown
+        reason?: { kind?: string; error?: { message?: string } }
+      }
+    },
     outcome: DeliveryOutcome,
     trackedEnd = false,
   ): Promise<void> {
@@ -1497,17 +1622,120 @@ export class ImEngine {
     }
     const chunk = event.data?.chunk
     const markAttempt = () => this.deferred.liveStart(sessionId, (event.data as { turn?: number })?.turn ?? this.observedTurns.get(sessionId)!)
-    if (event.type === 'assistant/chunk' && channel.beginReply && isAssistantTextDelta(chunk)) {
-      markAttempt()
-      // 事件回调不在请求链路里，流式更新失败必须自兜底，避免 unhandled rejection
-      void this.streams.onTextDelta(streamKey, chunk.text, () => channel.beginReply!(binding.chatId).catch(() => undefined), sessionId)
-        .catch((error) => {
-          this.log(`[${channel.id}] 流式更新失败: ${error instanceof Error ? error.message : String(error)}`)
-        })
+    // 中间态（思考 / 工具进度）只推给显式声明支持的渠道，其他渠道保持原样。
+    const statusStream = channel.beginReply !== undefined && channel.replyStatus === true
+    const startStream = () => channel.beginReply!(binding.chatId, this.streams.statusOf(streamKey)).catch(() => undefined)
+    const pushStatus = (line: string) => {
+      if (!statusStream) return
+      void this.streams.onStatus(streamKey, line, startStream, sessionId).catch((error) => {
+        this.log(`[${channel.id}] 状态行更新失败: ${error instanceof Error ? error.message : String(error)}`)
+      })
+    }
+    // 状态行文案和命令回复共用同一套中英对照；语言取宿主当前偏好。
+    const hint = (): StreamHint => {
+      let current = this.streamHints.get(streamKey)
+      if (!current) this.streamHints.set(streamKey, current = { reasoning: 0, shown: 0, tools: 0, text: false })
+      return current
+    }
+    const thinkingTurn = event.data?.turn ?? this.observedTurns.get(sessionId)
+    const thinkingTarget: ThinkingDisplayTarget = {
+      key: JSON.stringify([streamKey, sessionId]), sessionId, channel, chatId: binding.chatId,
+      turn: thinkingTurn, config: this.resolveConfig(channel.id).thinkingDisplay,
+      isCurrent: () => {
+        if (!stillDeliverable() || normalizeThinkingDisplay(this.resolveConfig(channel.id).thinkingDisplay).mode !== 'collapsed'
+          || (channel.canDeliverDeferred && !channel.canDeliverDeferred())
+          || this.deferred.coldTurn(sessionId, thinkingTurn)) return false
+        const observed = this.observedTurns.get(sessionId)
+        if (thinkingTurn !== undefined && observed !== undefined && thinkingTurn !== observed) return false
+        return !this.deferred.turnEntries(sessionId, thinkingTurn).some(entry => entry.status === 'blocked' || !this.validDelivery(entry))
+      },
+      label: (final, total) => final
+        ? notice(this.ctx, '🧠 思考过程 · {0} 字', formatThinkingChars(total))
+        : notice(this.ctx, '🧠 思考中… · {0} 字', formatThinkingChars(total)),
+    }
+    if (event.type === 'turn/start') this.thinking.start(thinkingTarget)
+    if (event.type === 'tool/call' && statusStream) {
+      const state = hint()
+      // 同一步里可能并发多个工具调用：编号优先用宿主给的 step，
+      // 结果再按 callId 配对，别让后一个调用把前一个的摘要顶掉。
+      const step = Number(event.data?.step)
+      const stepNo = step > 0 ? step : state.tools + 1
+      state.tools = Math.max(state.tools, stepNo)
+      state.text = false
+      const name = typeof event.data?.name === 'string' && event.data.name.trim() ? event.data.name.trim() : notice(this.ctx, '工具')
+      // 光有工具名等于没说：把「跑的什么命令 / 改的哪个文件」一并带上。
+      const detail = describeToolCall(name, event.data?.arguments)
+      const call: ToolStatusCall = { step: stepNo, name, detail, at: Number(event.time) || Date.now() }
+      if (typeof event.data?.callId === 'string') {
+        state.calls ??= new Map()
+        state.calls.set(event.data.callId, call)
+      }
+      state.tool = call
+      pushStatus(`🔧 ${notice(this.ctx, '第 {0} 步', stepNo)} · ${name}${detail ? ` — ${detail}` : ''}`)
+      return
+    }
+    if (event.type === 'tool/result' && statusStream) {
+      const state = this.streamHints.get(streamKey)
+      if (!state) return
+      const callId = event.data?.message?.toolCallId ?? event.data?.toolCallId
+      const call = (typeof callId === 'string' ? state.calls?.get(callId) : undefined)
+        ?? (state.calls?.size === 1 ? [...state.calls.values()][0] : undefined)
+        ?? state.tool
+      if (!call) return
+      // 一次调用只回写一次结果；之后模型继续思考，状态行会被下一步覆盖。
+      if (typeof callId === 'string') state.calls?.delete(callId)
+      if (state.tool === call) state.tool = undefined
+      // 正文事件已进入队列后，迟到的工具结果不能重新盖在正文上。
+      if (state.text || call.bodyStarted) return
+      const failed = event.data?.message?.isError === true || event.data?.error !== undefined
+      const elapsed = formatToolDuration((Number(event.time) || Date.now()) - call.at)
+      const head = `${failed ? '❌' : '✅'} ${notice(this.ctx, '第 {0} 步', call.step)} · ${call.name}${elapsed ? ` · ${elapsed}` : ''}`
+      pushStatus(call.detail ? `${head} — ${call.detail}` : head)
+      return
+    }
+    if (event.type === 'assistant/chunk') {
+      if (chunk?.type === 'reasoning-delta' && typeof chunk.text === 'string' && chunk.text.length > 0) {
+        const state = hint()
+        state.reasoning += chunk.text.length
+        this.thinking.append(thinkingTarget, chunk.text)
+        if (!statusStream) return
+        // 先立刻亮出「思考中」，之后每 200 字刷一次体量，
+        // 别把 Telegram 的编辑配额花在个位数变化上。
+        if (state.shown === 0) {
+          state.shown = state.reasoning
+          pushStatus(notice(this.ctx, '🧠 思考中…'))
+        } else if (state.reasoning - state.shown >= 200) {
+          state.shown = state.reasoning
+          pushStatus(notice(this.ctx, '🧠 思考中… {0} 字', formatThinkingChars(state.reasoning)))
+        }
+        return
+      }
+      if (isAssistantTextDelta(chunk) && channel.beginReply) {
+        const state = hint()
+        // 正文一到就撤掉状态行，聊天里只剩正在生长的答案。
+        // 只有状态消息已经存在时才需要撤，否则会为一次空状态多开一条消息。
+        if (statusStream) {
+          state.text = true
+          // 已开始正文时记录每个未完成工具，后续新工具不能恢复旧结果的展示资格。
+          for (const call of state.calls?.values() ?? []) call.bodyStarted = true
+          if (state.tool) state.tool.bodyStarted = true
+          if (this.streams.statusOf(streamKey)) pushStatus('')
+        }
+        markAttempt()
+        // 事件回调不在请求链路里，流式更新失败必须自兜底，避免 unhandled rejection
+        void this.streams.onTextDelta(streamKey, chunk.text, startStream, sessionId)
+          .catch((error) => {
+            this.log(`[${channel.id}] 流式更新失败: ${error instanceof Error ? error.message : String(error)}`)
+          })
+      }
       return
     }
     if (event.type === 'turn/end') {
-      const reason = (event.data as { reason?: { kind?: string; error?: unknown; reason?: unknown } } | undefined)?.reason
+      // 先把最后一段思考写进折叠消息，再释放本回合的中间态。
+      const thinkingFinal = this.thinking.finish(thinkingTarget)
+      this.progress.delivery(sessionId, thinkingTurn, thinkingFinal.then(() => undefined))
+      this.streamHints.delete(streamKey)
+      const reason = (event.data as { reason?: { kind?: string; error?: { message?: string } } } | undefined)?.reason
       this.log(`[${channel.id}] 回合结束 ${sessionId}: ${reason?.kind ?? 'ok'}`)
       const failure = imTurnFailure(reason)
       if (failure && !trackedEnd) {
@@ -1515,7 +1743,10 @@ export class ImEngine {
         this.log(`[${channel.id}] 回合${failure} ${sessionId}: ${detail || '无原因'}`)
         const failed = [notice(this.ctx, IM_TURN_FAILURE_HEAD[failure]), ...(detail ? [notice(this.ctx, '原因：{0}', detail)] : [])].join('\n\n')
         const taken = await this.streams.take(streamKey, sessionId)
-        if (taken.invalidated || !stillDeliverable()) return
+        if (taken.invalidated || !stillDeliverable()) {
+          await this.discardEmptyTake(taken)
+          return
+        }
         let failureDelivered: boolean
         if (taken.stream) {
           failureDelivered = await taken.stream.finish([taken.text, failed].filter(Boolean).join('\n\n')).then(() => true).catch(() => this.deliver(channel, binding.chatId, failed))
@@ -1524,6 +1755,9 @@ export class ImEngine {
         }
         // 仅在确已送达时标记，失败后同回合残留的 assistant/message 还有机会补发
         if (failureDelivered) this.streams.markDelivered(streamKey, sessionId)
+      } else {
+        // 正常收口：只有状态行、没有正文的占位直接删掉，别把「第 N 步」留在聊天里。
+        this.streams.discard(streamKey, sessionId)
       }
       return
     }
@@ -1535,23 +1769,49 @@ export class ImEngine {
           this.log(`[${channel.id}] 跳过含工具调用的中间叙述 ${sessionId}`)
           return
         }
+        // 这一步只有工具调用、还没有任何正文：把状态占位原地留着，
+        // 连 take 都不要做（取走再放回在并发事件下会丢流，聊天里就会一条条刷屏）。
+        if (!text) {
+          const live = this.streams.peek(streamKey, sessionId)
+          if (live && !live.text) return
+        }
         const taken = await this.streams.take(streamKey, sessionId)
         stopped = !!taken.invalidated || !stillDeliverable()
-        if (stopped) return
+        if (stopped) {
+          await this.discardEmptyTake(taken)
+          return
+        }
         if (taken.stream) {
           const finalText = text || taken.text
+          // 这一步只有工具调用、没有正文：状态消息留着，下一步继续改同一条，
+          // 否则每个工具调用都会另开一条半截消息。
+          if (!finalText) {
+            this.streams.restore(streamKey, taken.stream, taken.text, sessionId)
+            return
+          }
           if (finalText) {
             outcome.content = true
             markAttempt()
+            // 分段回复：第一条沿用既有流式收口（QQ 等渠道的 finish 就是发一条），
+            // 其余按间隔逐条补发；第一条也等一个随机间隔，免得刚说完就弹出来。
+            // 中途失败按「已送出过」处理，避免整条重发。
+            const bubbles = this.segmentBubbles(channel, finalText)
             let delivered = true
+            if (bubbles.length > 1 && !await this.pauseBeforeSegment(channel.id)) return
             try {
-              await taken.stream.finish(finalText)
+              await taken.stream.finish(bubbles[0] ?? finalText)
             } catch (error) {
               // 请求可能已经到达渠道，不能自动补一份重复回复。
               this.log(`[${channel.id}] 流式收口结果未知，请通过 /delivery 查询: ${error instanceof Error ? error.message : String(error)}`)
               delivered = false
               outcome.ok = false
               this.streams.markDelivered(streamKey, sessionId)
+            }
+            if (delivered && bubbles.length > 1) {
+              if (!await this.deliverSegments(channel, binding.chatId, bubbles.slice(1), outcome)) {
+                delivered = false
+                this.streams.markDelivered(streamKey, sessionId)
+              }
             }
             outcome.ok = outcome.ok && delivered
             if (delivered) this.streams.markDelivered(streamKey, sessionId)
@@ -1565,8 +1825,13 @@ export class ImEngine {
         if (text) {
           outcome.content = true
           markAttempt()
-          this.log(`[${channel.id}] 准备回复 ${sessionId}，长度 ${text.length}`)
-          const delivered = await this.deliver(channel, binding.chatId, text, outcome)
+          const bubbles = this.segmentBubbles(channel, text)
+          this.log(`[${channel.id}] 准备回复 ${sessionId}，长度 ${text.length}${bubbles.length > 1 ? `，分 ${bubbles.length} 条` : ''}`)
+          let delivered = bubbles.length > 1
+            ? await this.pauseBeforeSegment(channel.id)
+              && await this.deliver(channel, binding.chatId, bubbles[0] ?? text, outcome)
+            : await this.deliver(channel, binding.chatId, bubbles[0] ?? text, outcome)
+          if (delivered && bubbles.length > 1) delivered = await this.deliverSegments(channel, binding.chatId, bubbles.slice(1), outcome)
           outcome.ok = outcome.ok && delivered
         } else {
           this.log(`[${channel.id}] 助手消息为空 ${sessionId}`)
@@ -1696,7 +1961,10 @@ export class ImEngine {
           terminalIds.push(entry.id)
         }
         const taken = await this.streams.take(`${channel.id}:${message.chatId}`, result.sessionId)
-        if (!valid()) return
+        if (!valid()) {
+          await this.discardEmptyTake(taken)
+          return
+        }
         if (taken.stream) {
           const body = text
           // 复用已有回复流发送异常说明；收口结果不明时不重复发送。
@@ -1731,6 +1999,70 @@ export class ImEngine {
     // 一片都没送到、且每次失败都是平台明确拒绝：不存在重复投递风险，交给自动补发。
     if (!deliveredAny && !ambiguous && outcome) outcome.definite = true
     return deliveredAny
+  }
+
+  /**
+   * 打开分段回复后按标记切消息。
+   *
+   * 渠道未开放、账号没开启、正文里没有标记、或标记全在围栏代码块里时，
+   * 返回原文一条，后续仍走原有投递路径，行为与发布前一致。
+   */
+  private segmentBubbles(channel: ChannelAdapter, text: string): string[] {
+    if (!channelSupportsSegmentReply(channel.id)) return [text]
+    const config = this.resolveConfig(channel.id)
+    if (config.segmentReply !== true) return [text]
+    const marker = config.segmentMarker?.trim() || DEFAULT_SEGMENT_MARKER
+    const bubbles = splitSegments(text, marker)
+    return bubbles.length > 0 ? bubbles : [text]
+  }
+
+  /** 逐条发送切好的分段消息，条与条之间随机留间隔；中途失败立即停，不整条重发。 */
+  private async deliverSegments(
+    channel: ChannelAdapter,
+    chatId: string,
+    segments: string[],
+    outcome?: DeliveryOutcome,
+  ): Promise<boolean> {
+    const config = this.resolveConfig(channel.id)
+    const minSecs = Math.max(0, config.segmentDelayMinSecs ?? DEFAULT_SEGMENT_DELAY_MIN_SECS)
+    const maxSecs = Math.max(minSecs, config.segmentDelayMaxSecs ?? DEFAULT_SEGMENT_DELAY_MAX_SECS)
+    for (const segment of segments) {
+      if (this.disposed) return false
+      // 每条消息的间隔各自从区间里取一次，读起来才像真人一句一句说。
+      const delay = randomSegmentDelay(minSecs * 1000, maxSecs * 1000)
+      if (delay > 0) {
+        // dispose 会中止 recoveryScope，等待随之立即结束，不拖住插件卸载。
+        try { await sleepWithSignal(delay, this.recoveryScope.signal) } catch { return false }
+      }
+      if (!await this.deliver(channel, chatId, segment, outcome)) return false
+    }
+    return true
+  }
+
+  /** 分段回复的第一条也要等一个随机间隔；等待被 dispose 中止时返回 false。 */
+  private async pauseBeforeSegment(channelId: string): Promise<boolean> {
+    const config = this.resolveConfig(channelId)
+    const minSecs = Math.max(0, config.segmentDelayMinSecs ?? DEFAULT_SEGMENT_DELAY_MIN_SECS)
+    const maxSecs = Math.max(minSecs, config.segmentDelayMaxSecs ?? DEFAULT_SEGMENT_DELAY_MAX_SECS)
+    const delay = randomSegmentDelay(minSecs * 1000, maxSecs * 1000)
+    if (delay <= 0) return !this.disposed
+    try {
+      await sleepWithSignal(delay, this.recoveryScope.signal)
+      return !this.disposed
+    } catch { return false }
+  }
+
+  /**
+   * 给系统提示用的分段说明：只对本插件已绑定、且渠道已开放的会话生效，
+   * 未绑定或该账号没开启分段回复时返回空串，提示词与发布前一致。
+   */
+  segmentInstructionForSession(sessionId: string): string {
+    const binding = this.router.bindingForSession(sessionId)
+    if (!binding) return ''
+    if (!channelSupportsSegmentReply(binding.channelId)) return ''
+    const config = this.resolveConfig(binding.channelId)
+    if (config.segmentReply !== true) return ''
+    return segmentInstruction(config.segmentMarker?.trim() || DEFAULT_SEGMENT_MARKER)
   }
 
   /**
@@ -1822,7 +2154,7 @@ export class ImEngine {
   /** 同一条提示失败后再发一次。微信正文和问题撞车时，第一次会失败，排空后的重试仍可在聊天里回答。 */
   private async retryInteraction(channel: ChannelAdapter, deliver: () => Promise<InteractionDeliveryResult>): Promise<InteractionDeliveryResult> {
     const first = await deliver()
-    if (first.status !== 'failed') return first
+    if (first.status !== 'failed' || first.retrySafe === false || first.retryAfterMs !== undefined) return first
     this.log(`[${channel.id}] 交互提示发送失败，重试一次`)
     return deliver()
   }
@@ -1836,6 +2168,19 @@ export class ImEngine {
     interactive?: { sessionId: string; message: ImMessage; choices: Choice[]; valid: () => boolean; cardText?: string },
   ): Promise<InteractionDeliveryResult> {
     let deliveredAny = false
+    // 拿不准卡片是否送达（delivery-unknown）时，整条重试可能让用户收到两套按钮，不能安全重试。
+    const requiresDefinite = channel.interactionRetryRequiresDefinite === true
+    let cardUnknown = false
+    // 分片失败统一收口：仅当「确定没送达过任何内容」时才允许上层整条重试。
+    const fail = (error: unknown): InteractionDeliveryResult => {
+      const retryAfterMs = Number((error as { retryAfterMs?: number })?.retryAfterMs)
+      return {
+        status: 'failed',
+        deliveredAny,
+        retrySafe: !requiresDefinite || (!cardUnknown && !deliveredAny && isDefiniteSendFailure(error)),
+        retryAfterMs: Number.isFinite(retryAfterMs) && retryAfterMs > 0 ? retryAfterMs : undefined,
+      }
+    }
     let tail = text
     // 卡片正文的上限：渠道的消息长度、卡片的正文上限各留一点余量给提示行。
     const cardRoom = interactive
@@ -1855,12 +2200,22 @@ export class ImEngine {
             this.log(`[${channel.id}] 已投递交互正文 ${chatId}，长度 ${chunk.length}`)
           } catch (error) {
             this.log(`[${channel.id}] 交互提示发送失败: ${error instanceof Error ? error.message : String(error)}`)
-            return { status: 'failed', deliveredAny }
+            return fail(error)
           }
         }
       }
+      // requiresDefinite 的渠道要盯住卡片是否「拿不准有没有发出去」：拿不准就不能整条重试。
+      const choiceChannel = requiresDefinite ? Object.assign(Object.create(channel) as ChannelAdapter, {
+        sendChoices: async (...args: Parameters<NonNullable<ChannelAdapter['sendChoices']>>) => {
+          try { return await channel.sendChoices!(...args) }
+          catch (error) {
+            if (error instanceof ChoiceSendError && error.reason === 'delivery-unknown') cardUnknown = true
+            throw error
+          }
+        },
+      }) : channel
       const body = overflow > 0 ? (interactive.cardText ?? text).slice(-cardRoom) : (interactive.cardText ?? text)
-      const result = await withReplyLocale(this.ctx, () => this.choices.show(channel, interactive.message, body, interactive.choices,
+      const result = await withReplyLocale(this.ctx, () => this.choices.show(choiceChannel, interactive.message, body, interactive.choices,
         interactive.sessionId, interactive.valid, replyText('点击按钮或按提示回复文字。')))
       if (!result) return { status: signal?.aborted ? 'aborted' : 'delivered', deliveredAny: true }
     }
@@ -1872,7 +2227,7 @@ export class ImEngine {
         this.log(`[${channel.id}] 已投递交互 ${chatId}，长度 ${chunk.length}`)
       } catch (error) {
         this.log(`[${channel.id}] 交互提示发送失败: ${error instanceof Error ? error.message : String(error)}`)
-        return { status: 'failed', deliveredAny }
+        return fail(error)
       }
       if (signal?.aborted) return { status: 'aborted', deliveredAny }
     }

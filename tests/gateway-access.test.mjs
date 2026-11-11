@@ -265,9 +265,10 @@ function makeEngine(t, onUnauthorized, sendImpl, services = {}, options = {}) {
     agentPreset: 'standard',
     mergeTimeoutSecs: 1,
     permissionPreset: 'danger-full-access',
-  }, () => undefined, onUnauthorized, undefined, options.resolvePrivateAccess, options.resolveCommandPermissions, undefined, [0])
+  }, () => undefined, onUnauthorized, undefined, options.resolvePrivateAccess, options.resolveCommandPermissions, undefined, [0], undefined, options.notify)
   const sent = []
   let inbound
+  if (options.notifyChannel) engine.register(options.notifyChannel)
   engine.register({
     id: 'telegram',
     label: 'Telegram',
@@ -361,13 +362,13 @@ test('允许所有私聊时审批留在原聊天，不再因未写入白名单�
       toolName: 'bash',
       callId: 'public-tool',
     }, () => {
-      // 原生提示照常出现在网页上；IM 与它并行，谁先答用谁。
       hostPrompted = true
       return new Promise(() => {})
     })
     pending.then((value) => { settled = value })
     await waitFor(() => sent.some((item) => item.text.includes('操作参数')))
-    assert.equal(hostPrompted, true, '原生审批提示必须照常交给宿主，不能被 IM 接管吞掉')
+    // 与上游同语义：IM 绑定会话的审批由 IM 独占，不再把原生提示并行放出来。
+    assert.equal(hostPrompted, false, 'IM 绑定会话的审批不应交回宿主')
     inbound({ chatId: 'user-1', userId: 'user-1', text: '批准', kind: 'dm', messageId: 'public-approve' })
     await waitFor(() => settled !== undefined)
     assert.equal(settled, 'allowed-once')
@@ -574,7 +575,7 @@ async function flushUntil(check, spins = 40) {
   throw new Error('flushUntil 超时')
 }
 
-test('未答复的审批不会进入下一轮，IM 到期后仍等原生提示', async (t) => {
+test('未答复的审批不会进入下一轮，IM 到期即拒绝并提示超时', async (t) => {
   t.mock.timers.enable({ apis: ['setTimeout'] })
   const { engine, inbound, sent, handlers, dmSessionId, ctx } = makeEngine(t)
   ctx.agents.get = () => ({ followup() { throw new Error('不应把审批期间的消息送进下一轮') } })
@@ -599,57 +600,75 @@ test('未答复的审批不会进入下一轮，IM 到期后仍等原生提示',
     assert.equal(sent.some((item) => item.text.includes('消息处理失败')), false)
     t.mock.timers.tick(5 * 60 * 1000)
     await flushUntil(() => sent.some((item) => item.text.includes('审批已超时，这次未执行')))
-    // IM 只是不再收回答；原生提示还在，不能替网页那边按取消收口。
-    assert.equal(settled, undefined, 'IM 超时后审批必须继续等原生提示')
+    // 与上游同语义：IM 提示超时即整个审批收口为 cancelled，不再挂着等原生提示。
+    assert.equal(settled, 'cancelled', 'IM 超时后审批按取消收口')
     assert.equal(sent.some((item) => item.text.includes('已拒绝')), false)
   } finally {
     engine.dispose()
   }
 })
 
-test('审批先由网页答：IM 只收到一条已结算提示，不再挂着等', async (t) => {
-  const { engine, sent, handlers, dmSessionId } = makeEngine(t)
-  engine.addAllowed('telegram', 'user-1')
+test('bridge：网页先答，IM 推送目标收到一条已结算提示', async (t) => {
+  // IM 绑定会话已与上游同语义（提示只在 IM 出、不并行原生提示）；
+  // 「网页先答还要补一句已结算」的体验保留在非 IM 会话的 bridge 路径上。
+  const pushed = []
+  let notifyInbound
+  const notifyChannel = {
+    id: 'qq_1', label: 'QQ', maxMessageLength: 2000,
+    start() {}, stop() {}, status: () => '已连接',
+    setMessageHandler(handler) { notifyInbound = handler },
+    async send(chatId, text) { pushed.push({ chatId, text }) },
+    async sendNotification() { return 'active' },
+    async sendChoices(message, text, buttons) { pushed.push({ chatId: message.chatId, text, buttons }); return { close: async () => {} } },
+  }
+  const { engine, handlers } = makeEngine(t, undefined, undefined, {}, {
+    notifyChannel,
+    notify: { resolveTarget: () => ({ target: { channelId: 'qq_1', chatId: 'owner-1', kind: 'dm' }, channel: notifyChannel }), settleMs: 0 },
+  })
+  engine.addAllowed('qq_1', 'owner-1')
   try {
     let answerHost
     const hostAnswer = new Promise((resolve) => { answerHost = resolve })
     const pending = handlers['approval/request']({
-      agent: {
-        id: dmSessionId,
-        session: {
-          id: dmSessionId,
-          events: [{ type: 'tool/call', data: { callId: 'web-first', name: 'bash', arguments: JSON.stringify({ command: 'pwd' }) } }],
-        },
-      },
+      agent: { session: { id: 'session-web-first' } },
       toolName: 'bash',
-      callId: 'web-first',
+      callId: 'call-web-first',
+      reason: '需要提权',
     }, () => hostAnswer)
-    // IM 提示照常发出去，但结论由网页那边先给。
-    await waitFor(() => sent.some((item) => item.text.includes('操作参数')))
-    assert.equal(engine.broker.has(dmSessionId), true)
+    await waitFor(() => pushed.some((item) => item.buttons))
     answerHost('allowed-once')
     assert.equal(await pending, 'allowed-once')
-    await waitFor(() => sent.some((item) => item.text.includes('该审批已在网页处理。')))
-    assert.equal(engine.broker.has(dmSessionId), false, '网页结算后 IM 侧必须清掉，不能再接受回答')
+    await waitFor(() => pushed.some((item) => item.text && item.text.includes('该审批已在网页处理。')))
+    assert.equal(engine.broker.has('session-web-first'), false, '网页结算后 IM 侧必须清掉，不能再接受回答')
   } finally {
     engine.dispose()
   }
 })
 
-test('审批先由 IM 答：原生提示被撤销，且不改动调用方传进来的 signal', async (t) => {
-  const { engine, inbound, sent, handlers, dmSessionId } = makeEngine(t)
-  engine.addAllowed('telegram', 'user-1')
+test('bridge：审批由 IM 按钮结算时原生提示被撤销，且不改动调用方的 signal', async (t) => {
+  // holdRemoteSignal 只剩非 IM 会话的 bridge 路径在用：IM 先答时撤掉网页弹窗，
+  // 结束后把 signal 原样还回去。IM 绑定会话已与上游同语义，不再动 request.signal。
+  const pushed = []
+  let notifyInbound
+  const notifyChannel = {
+    id: 'qq_1', label: 'QQ', maxMessageLength: 2000,
+    start() {}, stop() {}, status: () => '已连接',
+    setMessageHandler(handler) { notifyInbound = handler },
+    async send(chatId, text) { pushed.push({ chatId, text }) },
+    async sendNotification() { return 'active' },
+    async sendChoices(message, text, buttons) { pushed.push({ chatId: message.chatId, text, buttons }); return { close: async () => {} } },
+  }
+  const { engine, handlers } = makeEngine(t, undefined, undefined, {}, {
+    notifyChannel,
+    notify: { resolveTarget: () => ({ target: { channelId: 'qq_1', chatId: 'owner-1', kind: 'dm' }, channel: notifyChannel }), settleMs: 0 },
+  })
+  engine.addAllowed('qq_1', 'owner-1')
   const controller = new AbortController()
   const req = {
-    agent: {
-      id: dmSessionId,
-      session: {
-        id: dmSessionId,
-        events: [{ type: 'tool/call', data: { callId: 'im-first', name: 'bash', arguments: JSON.stringify({ command: 'pwd' }) } }],
-      },
-    },
+    agent: { session: { id: 'session-web-imfirst' } },
     toolName: 'bash',
-    callId: 'im-first',
+    callId: 'call-im-first',
+    reason: '需要提权',
     signal: controller.signal,
   }
   let hostDismissed = false
@@ -661,8 +680,9 @@ test('审批先由 IM 答：原生提示被撤销，且不改动调用方传进�
         reject(new Error('dismissed'))
       }, { once: true })
     }))
-    await waitFor(() => sent.some((item) => item.text.includes('操作参数')))
-    inbound({ chatId: 'user-1', userId: 'user-1', text: '批准', kind: 'dm', messageId: 'im-first-approve' })
+    await waitFor(() => pushed.some((item) => item.buttons))
+    const allow = pushed.find((item) => item.buttons).buttons[0].token
+    notifyInbound({ chatId: 'owner-1', userId: 'owner-1', kind: 'dm', text: '', messageId: 'tap-signal', actionToken: allow })
     assert.equal(await pending, 'allowed-once')
     assert.equal(hostDismissed, true, 'IM 结算后原生提示必须被撤掉')
     assert.equal(req.signal, controller.signal, '调用方的 signal 不能在请求结束后被换掉')
@@ -751,14 +771,14 @@ test('审批参数读不到时仍在聊天里收决定，原生提示也保留',
   }
 })
 
-test('审批提示发送失败时交回原生提示，不再把用户按拒绝处理', async (t) => {
+test('审批提示发送失败即拒绝收口，不重试未知失败（上游交付守护语义）', async (t) => {
   const failed = makeEngine(t, undefined, async (_chatId, text, sent) => {
     sent.push({ chatId: 'user-1', text })
     if (text.includes('DeepSeek Harness 需要你的审批')) throw new Error('offline')
   })
   failed.engine.addAllowed('telegram', 'user-1')
   try {
-    // IM 发不出去，但网页上的原生提示还在：结论由宿主给，不能替用户拒绝。
+    // IM 发不出去就拒绝：拿不准有没有送达时重发可能让用户收到两套按钮。
     const outcome = await failed.handlers['approval/request']({
       agent: {
         id: failed.dmSessionId,
@@ -773,7 +793,8 @@ test('审批提示发送失败时交回原生提示，不再把用户按拒绝�
       toolName: 'bash',
       callId: 'call-offline',
     }, async () => 'browser-owned')
-    assert.equal(outcome, 'browser-owned')
+    assert.equal(outcome, 'rejected')
+    // 这个 stub 渠道没声明 interactionRetryRequiresDefinite：按上游语义允许安全重试一次。
     assert.equal(failed.sent.filter((item) => item.text.includes('DeepSeek Harness 需要你的审批')).length, 2)
   } finally {
     failed.engine.dispose()
@@ -999,12 +1020,12 @@ test('并发第二个审批发送失败不会取消第一个审批', async (t) =
   try {
     const first = setup.handlers['approval/request'](request('call-first', 'first-command'), () => new Promise(() => {}))
     await waitFor(() => setup.sent.some((item) => item.text.includes('first-command')))
-    // 第二个提示发不出去：不能替用户拒绝，交回原生提示（这里由 next 代表网页决定）。
+    // 第二个提示发不出去：按上游语义拒绝收口，但不能牵连第一个审批。
     const second = setup.handlers['approval/request'](request('call-second', 'second-command'), async () => 'browser-owned')
 
     setup.inbound({ chatId: 'user-1', userId: 'user-1', text: '批准', kind: 'dm', messageId: 'approve-before-failure' })
     assert.equal(await first, 'allowed-once')
-    assert.equal(await second, 'browser-owned')
+    assert.equal(await second, 'rejected')
   } finally {
     setup.engine.dispose()
   }

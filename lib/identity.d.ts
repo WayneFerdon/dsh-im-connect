@@ -13,12 +13,10 @@ export declare const PACKAGE_NAME = "dsh-im-connect-fork";
 export declare const PLUGIN_NAME = "dsh-im-connect-fork";
 /** 默认状态目录名（`$DSH_HOME/<name>`），必须与上游区分，否则两边写同一份配置。 */
 export declare const STATE_DIR = "dsh-im-connect-fork";
-/** HTTP 前缀：`/api/<name>`。 */
-export declare const API_BASE = "/api/dsh-im-connect-fork";
+/** HTTP 前缀：上游 v1.0.20 起统一为 `/api/michengai/<name>` 命名空间，fork 沿用同一形状。 */
+export declare const API_BASE = "/api/michengai/dsh-im-connect-fork";
 /** 路由分段用的前缀（不含 /api）。 */
 export declare const API_PREFIX = "dsh-im-connect-fork";
 /** effect 名称前缀，日志与错误里能一眼看出属于哪个插件。 */
 export declare const EFFECT_PREFIX = "im-connect-fork";
-/** 在线更新端点：上游路径带 `michengai`，这里沿用同一形状但换成自己的包名。 */
-export declare const UPDATE_ENDPOINT = "/api/michengai/dsh-im-connect-fork/update";
 //# sourceMappingURL=identity.d.ts.map

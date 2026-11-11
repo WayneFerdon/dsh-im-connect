@@ -17,7 +17,7 @@ export const IDENTITY = {
   packageName: 'dsh-im-connect-fork',
   pluginName: 'dsh-im-connect-fork',
   stateDir: 'dsh-im-connect-fork',
-  apiBase: '/api/dsh-im-connect-fork',
+  apiBase: '/api/michengai/dsh-im-connect-fork',
   apiPrefix: 'dsh-im-connect-fork',
   effectPrefix: 'im-connect-fork',
 }
@@ -28,8 +28,7 @@ export const IDENTITY = {
  */
 const RENAMES = [
   { from: '"@michengai/dsh-im-connect"', to: '"dsh-im-connect-fork"', required: true, what: '包名 / 加载器 id' },
-  { from: '"/api/dsh-im-connect"', to: '"/api/dsh-im-connect-fork"', required: true, what: 'API 前缀' },
-  { from: '"/api/michengai/dsh-im-connect/update"', to: '"/api/michengai/dsh-im-connect-fork/update"', required: true, what: '更新端点' },
+  { from: '"/api/michengai/dsh-im-connect"', to: '"/api/michengai/dsh-im-connect-fork"', required: true, what: 'API 前缀' },
   { from: 'const IM_LOCALE_NS = "im-connect";', to: 'const IM_LOCALE_NS = "im-connect-fork";', required: true, what: '语言命名空间' },
   { from: '"dsh-im-connect:', to: '"dsh-im-connect-fork:', required: true, what: '自定义事件名' },
   { from: '"dsh-im-connect.', to: '"dsh-im-connect-fork.', required: true, what: 'localStorage 键' },
@@ -43,20 +42,23 @@ const RENAMES = [
   { from: 'https://github.com/MichengAI/dsh-im-connect/issues', to: 'https://github.com/WayneFerdon/dsh-im-connect/issues', required: false, what: '设置页 issues 链接' },
   { from: 'https://github.com/MichengAI/dsh-im-connect', to: 'https://github.com/WayneFerdon/dsh-im-connect', required: false, what: '设置页仓库链接' },
   { from: '[dsh-im-connect]', to: '[dsh-im-connect-fork]', required: false, what: '日志前缀' },
-  // 两个插件在设置页并列时，标签必须能区分。上游改了这两句就退化成同名，只是不美观。
-  { from: '"settings.label": "IM助理", "settings.title": "IM助理"', to: '"settings.label": "IM助理·Fork", "settings.title": "IM助理·Fork"', required: false, what: '中文设置页标题' },
-  { from: '"settings.label": "IM Assistant", "settings.title": "IM Assistant"', to: '"settings.label": "IM Assistant (Fork)", "settings.title": "IM Assistant (Fork)"', required: false, what: '英文设置页标题' },
+  // 两个插件在设置页并列时，标签必须能区分。上游 v1.0.30 起拆成 8 语言、label/title 不再相邻，
+  // 只改中英两种；上游改了这些句子就退化成同名，只是不美观。
+  { from: '"settings.label": "IM助理"', to: '"settings.label": "IM助理·Fork"', required: false, what: '中文设置页标签' },
+  { from: '"settings.title": "IM助理"', to: '"settings.title": "IM助理·Fork"', required: false, what: '中文设置页标题' },
+  { from: '"settings.label": "IM Assistant"', to: '"settings.label": "IM Assistant (Fork)"', required: false, what: '英文设置页标签' },
+  { from: '"settings.title": "IM Assistant"', to: '"settings.title": "IM Assistant (Fork)"', required: false, what: '英文设置页标题' },
 ]
 
 /** 改写结果里的自检：这些新标识必须出现，这些旧标识必须消失。 */
 const MUST_APPEAR = [
   { token: 'id: "dsh-im-connect-fork"', what: '加载器 id' },
-  { token: '"/api/dsh-im-connect-fork"', what: 'API 前缀' },
+  { token: '"/api/michengai/dsh-im-connect-fork"', what: 'API 前缀' },
   { token: 'const IM_LOCALE_NS = "im-connect-fork";', what: '语言命名空间' },
 ]
 const MUST_VANISH = [
   { token: '"@michengai/dsh-im-connect"', what: '上游包名' },
-  { token: '"/api/dsh-im-connect"', what: '上游 API 前缀' },
+  { token: '"/api/michengai/dsh-im-connect"', what: '上游 API 前缀' },
   { token: 'id: "im-assistant",', what: '上游设置页插槽 id' },
 ]
 

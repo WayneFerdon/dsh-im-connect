@@ -3,11 +3,14 @@ import { Agent, ProxyAgent, type Dispatcher } from 'undici'
 import { DeliveryRejected } from '../engine/deferred-delivery.js'
 import { notice } from '../engine/command-locale.js'
 import { diagnosticJson, DiagnosticError, probe, requireDiagnostic } from './diagnostics.js'
-import type { ChannelAdapter, ImMedia, ImMessage, ReplyStream } from '../engine/types.js'
-import { fileForm, fileRequest } from './file-send.js'
+import type { ChannelAdapter, ImMedia, ImMessage, ReplyStream, ThinkingOptions } from '../engine/types.js'
+import { fileForm } from './file-send.js'
 import { JsonStateFile } from '../engine/json-state.js'
-import { sleepWithSignal, timeoutSignal } from '../engine/abort.js'
+import { fileOperation, sleepWithSignal, timeoutSignal } from '../engine/abort.js'
 import { fileMedia, imageMedia, MAX_CHANNEL_IMAGE_BYTES } from './channel-image-download.js'
+import { retryTelegram } from './telegram-retry.js'
+import { isInboundAddressed, type MentionPolicy } from './mention-policy.js'
+import { renderThinkingBlock } from './thinking-block.js'
 
 export interface TelegramConfig {
   token?: string
@@ -15,6 +18,10 @@ export interface TelegramConfig {
   host?: { get(name: string): unknown }
   proxyMode?: 'inherit' | 'direct' | 'custom'
   proxyUrl?: string
+  /** 群聊触发策略：默认 `addressed`（私聊 / 回复 bot / @bot），`always` 表示普通群消息也触发。 */
+  mentionPolicy?: MentionPolicy
+  /** 只对这些群放宽触发（群 id 字符串）；未列出的群保持默认策略。 */
+  freeChatGroups?: readonly string[]
 }
 
 interface TgUpdate {
@@ -48,6 +55,38 @@ interface TgUpdate {
 }
 
 const API = 'https://api.telegram.org'
+const POLL_REQUEST_TIMEOUT_MS = 35_000
+
+/**
+ * 状态表情的总预算。冷连接（刚启动、连接被平台关掉之后）的 TLS 握手 + 请求
+ * 会明显超过 2 秒，热连接约 0.6 秒；只给一次 2 秒的机会正是「偶发丢表情」的来源。
+ */
+const STATUS_REACTION_TIMEOUT_MS = 10_000
+/**
+ * 结果表情（完成 / 失败 / 取消）的预算：整聊天限流时 retry_after 常有 20–40 秒，
+ * 中间态等它没有意义，但晚到的 👍 仍然有用，所以终态愿意等过一次冷却。
+ */
+const STATUS_REACTION_FINAL_TIMEOUT_MS = 50_000
+/** 单次尝试的预算：一次尝试不能吃掉整个重试窗口。 */
+const STATUS_REACTION_ATTEMPT_TIMEOUT_MS = 3000
+/** 状态表情的重试间隔；限流时按 retry_after 放宽，冷却太长则直接放弃。 */
+const STATUS_REACTION_DELAYS_MS = [400, 1200] as const
+/**
+ * typing 心跳的请求预算。必须覆盖一次冷连接握手 + 平台往返：
+ * 本机到 api.telegram.org 的实测往返是 2.2–2.4 秒，2 秒的上限会在请求送达前
+ * 就把它自己取消掉，「正在输入」因此整段消失。typing 每 4 秒才发一次，
+ * 放宽到 6 秒仍然有界，不会堆积请求。
+ */
+const TYPING_REQUEST_TIMEOUT_MS = 6000
+/**
+ * typing 自己吃到 429 后的退避上限。正文 / 编辑的冷却再长也不牵连 typing：
+ * 一个群被编辑限流几十秒时，「正在输入」不该跟着整段消失。
+ */
+const TYPING_COOLDOWN_MAX_MS = 30_000
+
+function isTerminalStatus(state: string): boolean {
+  return state === 'success' || state === 'ended' || state === 'error' || state === 'cancelled'
+}
 
 /**
  * 编码 Telegram 会话键：
@@ -75,6 +114,16 @@ export function parseTelegramChatId(chatId: string): { chatId: number | string; 
     chatId: Number.isSafeInteger(num) ? num : idPart,
     threadId: /^[1-9]\d*$/.test(rawThread) ? Number(rawThread) : undefined,
   }
+}
+
+/**
+ * 状态表情要落在「用户那条消息」上，必须用 Telegram 的 message_id；
+ * 入站事件的 messageId 是 update_id（用于去重），拿它调 setMessageReaction
+ * 只会得到 Bad Request: message to react not found。
+ */
+function reactionMessageId(message: ImMessage): number | undefined {
+  const id = Number(message.platformMessageId)
+  return Number.isSafeInteger(id) && id > 0 ? id : undefined
 }
 
 const FENCE_LINE = /^\s{0,3}(?:`{3,}|~{3,})/
@@ -119,6 +168,19 @@ export function toTelegramRichMarkdown(value: string): string | undefined {
   return toTelegramHardBreaks(text).replace(/&/g, '&amp;').replace(/</g, '&lt;').replace(/>/g, '&gt;')
 }
 
+/** 每个聊天当前还没收口的那条回复消息；状态行与正文合成同一条 Telegram 消息。 */
+interface OpenReply {
+  messageId: number
+  body: string
+  status: string
+  last: string
+  timer: ReturnType<typeof setTimeout> | undefined
+  pendingBody: string | undefined
+  inflight: Promise<void>
+  closed: boolean
+  reused: boolean
+}
+
 export function createTelegramChannel(config: TelegramConfig, log: (line: string) => void): ChannelAdapter | undefined {
   const token = config.token?.trim()
   if (!token) return undefined
@@ -153,11 +215,119 @@ export function createTelegramChannel(config: TelegramConfig, log: (line: string
 
   // Rich message 是较新的 Bot API 方法；一旦确认不可用就一直走纯文本，避免每条消息都先失败一次。
   let richDisabled = false
+  /** 连续 typing 失败次数：只记第一条失败日志，成功一次即清零。 */
+  let typingFailureStreak = 0
+  /** typing 自己的一份冷却：与正文 / 编辑的 429 冷却互不影响。 */
+  const typingCooldownUntil = new Map<string, number>()
+  /** 每个进程只记一次「typing 确实送达」，用于确认修复在线。 */
+  let typingConfirmed = false
+  // 429 按聊天记冷却：一个群/会话限流不应阻塞其他聊天的正常发送。
+  const MAX_COOLDOWN_MS = 5 * 60_000
+  const rateLimitedUntil = new Map<string, number>()
+  /**
+   * 平台消息配额。群聊 20 条/分钟、私聊 1 条/秒是 Telegram 的硬上限，
+   * 新消息和 editMessageText 都算在内；超了就是 20–40 秒起步的 flood wait。
+   * 这里用令牌桶提前刹车：事后按 retry_after 退避只会一边被罚一边继续排队。
+   */
+  const PRIVATE_BURST = 10
+  const GROUP_BURST = 5
+  const GROUP_MESSAGES_PER_MINUTE = 20
+  const PRIVATE_MESSAGES_PER_SECOND = 1
+  const MESSAGE_MUTATIONS = new Set(['sendMessage', 'sendRichMessage', 'editMessageText'])
+  const messageBuckets = new Map<string, { tokens: number; at: number }>()
+  function cooldownKey(chatId: unknown): string { return chatId === undefined || chatId === null ? '' : String(chatId) }
+  /** 返回 0 表示现在可以发；返回毫秒表示还要等多久才有配额。 */
+  function takeMessageToken(key: string): number {
+    const group = key.startsWith('-')
+    const perSecond = group ? GROUP_MESSAGES_PER_MINUTE / 60 : PRIVATE_MESSAGES_PER_SECOND
+    const burst = group ? GROUP_BURST : PRIVATE_BURST
+    const now = Date.now()
+    let bucket = messageBuckets.get(key)
+    if (!bucket) {
+      if (messageBuckets.size >= 256) messageBuckets.clear()
+      bucket = { tokens: burst, at: now }
+      messageBuckets.set(key, bucket)
+    }
+    const tokens = Math.min(burst, bucket.tokens + ((now - bucket.at) / 1000) * perSecond)
+    bucket.tokens = tokens
+    bucket.at = now
+    if (tokens >= 1) { bucket.tokens = tokens - 1; return 0 }
+    return Math.ceil(((1 - tokens) / perSecond) * 1000)
+  }
+  function floodRemaining(chatId: unknown): number {
+    const key = cooldownKey(chatId)
+    return key ? Math.max(0, (rateLimitedUntil.get(key) ?? 0) - Date.now()) : 0
+  }
+  /**
+   * 最终正文、命令回复这类消息必须送达：配额不够就等（最多 15 秒），等到了再发。
+   * 只对装饰性/中间态传 0——它们没有配额就直接放弃，交给下一次刷新。
+   */
+  const ESSENTIAL_BUDGET_WAIT_MS = 15_000
+  async function waitForBudget(chatId: unknown, maxWaitMs: number, signal?: AbortSignal): Promise<number> {
+    const key = cooldownKey(chatId)
+    if (!key) return 0
+    let remaining = maxWaitMs
+    for (;;) {
+      const wait = takeMessageToken(key)
+      if (wait <= 0) return 0
+      if (wait > remaining) return wait
+      remaining -= wait
+      await sleepWithSignal(wait, signal).catch(() => undefined)
+      if (signal?.aborted) return wait
+    }
+  }
+  /** 令牌用尽不是平台拒绝，而是「还没轮到」：正文等配额，装饰性消息直接丢。 */
+  function budgetExhausted(waitMs: number): DeliveryRejected {
+    return Object.assign(new DeliveryRejected('telegram message budget exhausted'), {
+      status: 429, rejected: true, retryAfterMs: waitMs, throttled: true,
+    })
+  }
+  function noteCooldown(chatId: unknown, retryAfterMs: number): void {
+    const key = cooldownKey(chatId)
+    if (!key) return
+    const wait = Math.min(Math.max(1000, Number.isFinite(retryAfterMs) ? retryAfterMs : 0), MAX_COOLDOWN_MS)
+    rateLimitedUntil.set(key, Math.max(rateLimitedUntil.get(key) ?? 0, Date.now() + wait))
+  }
+  function checkCooldown(chatId: unknown): void {
+    const key = cooldownKey(chatId)
+    const remaining = key ? (rateLimitedUntil.get(key) ?? 0) - Date.now() : 0
+    if (remaining > 0) throw Object.assign(new DeliveryRejected('telegram delivery rate limited'), {
+      status: 429, rejected: true, retryAfterMs: remaining,
+    })
+  }
+  // 每个聊天当前还没收口的那条回复消息（见 beginReply）：中途重新开流时复用它，不再另发一条。
+  const openReplies = new Map<string, OpenReply>()
+  const openingReplies = new Map<string, object>()
+  interface ThinkingState {
+    messageId?: number
+    last?: string
+    plain: boolean
+    sealed: boolean
+    failed?: unknown
+    scope: AbortController
+    pending?: { text: string; options?: ThinkingOptions }
+    running?: Promise<void>
+    guard: { signal: AbortSignal; isCurrent?: () => boolean }
+    detach: () => void
+  }
+  // Explicit turn identity, not the chat's most recent message. Keep only the latest pending snapshot.
+  const openThinking = new Map<string, ThinkingState>()
+  const activeThinking = new Set<ThinkingState>()
+  function clearThinking(): void {
+    for (const state of activeThinking) {
+      state.pending = undefined
+      state.scope.abort()
+      state.detach()
+    }
+    activeThinking.clear()
+    openThinking.clear()
+  }
 
   function richUnsupported(error: unknown): boolean {
     const status = Number((error as { status?: number } | undefined)?.status)
     if (status === 404) return true
-    return /not found|unknown method|unsupported/i.test(error instanceof Error ? error.message : '')
+    // 只认「方法不存在」；消息被删/chat 不存在不能当成富文本能力缺失，否则会全局退化为纯文本。
+    return /unknown method|unsupported/i.test(error instanceof Error ? error.message : '')
   }
 
   async function sendMessageText(chatId: string, text: string): Promise<void> {
@@ -169,32 +339,210 @@ export function createTelegramChannel(config: TelegramConfig, log: (line: string
         await api('sendRichMessage', { chat_id: route.chatId, ...threadParam, rich_message: { markdown } })
         return
       } catch (error) {
-        // 响应超时或连接中断时，原消息可能已经送达，不能再发一份。
+        // Transport retries already ran; do not restart their budget by switching formats.
         if ((error as { rejected?: boolean })?.rejected !== true) throw error
-        // 限流时再发一次纯文本只会再被限流，直接交给上层退避重试。
         if (error instanceof DeliveryRejected) throw error
+        // Only unsupported rich payload/method errors may fall back to plain text.
+        if (![400, 404].includes(Number((error as { status?: number }).status))) throw error
         if (richUnsupported(error)) richDisabled = true
       }
     }
     await api('sendMessage', { chat_id: route.chatId, ...threadParam, text })
   }
 
-  async function api<T>(method: string, body: Record<string, unknown>, timeoutMs = 30_000): Promise<T> {
-    const res = await fetchTelegram(`${API}/bot${token}/${method}`, {
-      method: 'POST',
-      headers: { 'content-type': 'application/json' },
-      body: JSON.stringify(body),
-      signal: timeoutSignal(timeoutMs, lifecycle?.signal),
-    })
-    const data = (await res.json()) as { ok: boolean; description?: string; error_code?: number; result: T }
-    if (!data.ok) {
-      const message = `telegram ${method}: ${data.description ?? 'unknown'}`
-      // 429 表示平台因限流未受理该请求，重发不会重复。
-      const error = Object.assign(data.error_code === 429 ? new DeliveryRejected(message) : new Error(message), { status: data.error_code, rejected: true })
-      if (data.error_code === 401) (error as Error & { code?: string }).code = 'telegram-401'
+  async function readApiResult<T>(method: string, res: Response, chatId: unknown, noteRateLimit = true): Promise<T> {
+    // Gateways may return HTML on transient HTTP failures; do not lose the status to JSON parsing.
+    if (res.status >= 500 || [408, 425].includes(res.status)) {
+      await res.body?.cancel().catch(() => undefined)
+      throw Object.assign(new Error(`telegram ${method}: HTTP ${res.status}`), { status: res.status })
+    }
+    let data: { ok: boolean; description?: string; error_code?: number; parameters?: { retry_after?: number }; result: T }
+    try { data = await res.json() as typeof data }
+    catch (error) {
+      if (!(res.status >= 400)) throw error
+      const retryAfterMs = Number(res.headers?.get('retry-after')) * 1000
+      // typing 的 429 只进它自己的短冷却，不能把正文 / 编辑的发送冷却一起推高，
+      // 否则 typing 与正文互相拖累，越限流越发不出去。
+      if (res.status === 429 && noteRateLimit && method !== 'sendChatAction') noteCooldown(chatId, retryAfterMs)
+      throw Object.assign(res.status === 429 ? new DeliveryRejected(`telegram ${method}: HTTP 429`) : new Error(`telegram ${method}: HTTP ${res.status}`), {
+        status: res.status, rejected: true, retryAfterMs,
+      })
+    }
+    if (!data.ok || res.ok === false) {
+      const status = data.error_code ?? res.status
+      const message = `telegram ${method}: ${data.description ?? 'request rejected'}`
+      const error = Object.assign(status === 429 ? new DeliveryRejected(message) : new Error(message), {
+        status, rejected: true, retryAfterMs: Number(data.parameters?.retry_after ?? res.headers?.get('retry-after')) * 1000,
+      })
+      if (status === 429 && noteRateLimit && method !== 'sendChatAction') noteCooldown(chatId, error.retryAfterMs)
+      if (status === 401) (error as Error & { code?: string }).code = 'telegram-401'
       throw error
     }
     return data.result
+  }
+
+  async function api<T>(method: string, body: Record<string, unknown>, timeoutMs = 30_000,
+    guard?: { signal: AbortSignal; isCurrent?: () => boolean }, options?: { bulk?: boolean }): Promise<T> {
+    if (stopped) throw new DOMException('Telegram channel stopped', 'AbortError')
+    const signals = [lifecycle?.signal, guard?.signal].filter((signal): signal is AbortSignal => signal !== undefined)
+    const scope = signals.length ? AbortSignal.any(signals) : undefined
+    const request = async (signal?: AbortSignal) => {
+      if (stopped || guard?.isCurrent?.() === false) throw new DOMException('Telegram delivery canceled', 'AbortError')
+      scope?.throwIfAborted()
+      if (MESSAGE_MUTATIONS.has(method)) {
+        checkCooldown(body.chat_id)
+        // 配额在发起请求前就扣：被限流打回来的请求同样计入平台流量，不能等到失败再算。
+        // 最终正文愿意等到配额（否则收口会变成「结果未知」）；中间态和装饰消息不等。
+        const wait = await waitForBudget(body.chat_id, options?.bulk === true ? 0 : ESSENTIAL_BUDGET_WAIT_MS, signal ?? scope)
+        if (wait > 0) throw budgetExhausted(wait)
+      }
+      const res = await fetchTelegram(`${API}/bot${token}/${method}`, {
+        method: 'POST', headers: { 'content-type': 'application/json' }, body: JSON.stringify(body),
+        redirect: 'error', signal: timeoutSignal(timeoutMs, signal ?? scope),
+      })
+      return readApiResult<T>(method, res, body.chat_id)
+    }
+    // Retry delivery, never task execution, polling, topic creation or unrelated mutations.
+    // 装饰性消息（思考过程）走单次尝试：限流窗口里重试只会把配额再烧一遍。
+    return MESSAGE_MUTATIONS.has(method) && options?.bulk !== true
+      ? retryTelegram(request, { signal: scope, method, log, edit: method === 'editMessageText' })
+      : request()
+  }
+
+  /**
+   * 设置 / 清空原消息上的状态表情。
+   *
+   * 这条请求以前只走一次 fileRequest：没有重试、不看 429 的 retry_after，失败又被
+   * 吞成一行无因日志，于是「偶尔」就永久丢掉一个表情。这里改成与正文同源的重试
+   * 语义，但预算更短：429 的 retry_after 往往几十秒，状态表情不值得为它挂住队列，
+   * 直接放弃，等下一次状态变更再显示。
+   *
+   * 两个刻意的边界：setMessageReaction 是幂等覆盖，重试不会留下第二条表情；
+   * 表情的 429 不写入按聊天的冷却，避免一行装饰性的失败拖慢真正的正文投递。
+   */
+  async function setStatusReaction(chatId: number | string, messageId: number,
+    reaction: Array<{ type: 'emoji'; emoji: string }>, signal: AbortSignal, budgetMs = STATUS_REACTION_TIMEOUT_MS): Promise<void> {
+    // 表情是装饰：限流窗口里直接放弃，把配额留给正文，也不延长平台的处罚窗口。
+    if (floodRemaining(chatId) > 0) return
+    await retryTelegram(async attemptSignal => {
+      const res = await fetchTelegram(`${API}/bot${token}/setMessageReaction`, {
+        method: 'POST', headers: { 'content-type': 'application/json' }, redirect: 'error',
+        body: JSON.stringify({ chat_id: chatId, message_id: messageId, reaction }),
+        signal: timeoutSignal(STATUS_REACTION_ATTEMPT_TIMEOUT_MS, attemptSignal),
+      })
+      await readApiResult('setMessageReaction', res, chatId, false)
+    }, {
+      signal, method: 'setMessageReaction', log, edit: true,
+      delaysMs: STATUS_REACTION_DELAYS_MS, budgetMs,
+    })
+  }
+
+  /** Seal finals synchronously; a slow final can never lend its message to the next turn. */
+  async function publishThinking(chatId: string, text: string, options?: ThinkingOptions): Promise<void> {
+    if (stopped || options?.signal?.aborted || options?.isCurrent?.() === false) return
+    const key = JSON.stringify([chatId, options?.streamId ?? 'legacy'])
+    let state = openThinking.get(key)
+    if (!state) {
+      if (!text.trim()) return
+      const scope = new AbortController()
+      const signal = options?.signal ? AbortSignal.any([scope.signal, options.signal]) : scope.signal
+      state = { plain: false, sealed: false, scope, guard: { signal, isCurrent: options?.isCurrent }, detach: () => {} }
+      const current = state
+      const cancel = () => {
+        current.pending = undefined
+        if (openThinking.get(key) === current) openThinking.delete(key)
+        activeThinking.delete(current)
+        current.detach()
+      }
+      current.detach = () => signal.removeEventListener('abort', cancel)
+      signal.addEventListener('abort', cancel, { once: true })
+      openThinking.set(key, current)
+      activeThinking.add(current)
+    }
+    if (state.failed) {
+      if (options?.final) {
+        openThinking.delete(key)
+        activeThinking.delete(state)
+        state.detach()
+      }
+      throw state.failed
+    }
+    state.pending = { text, options }
+    if (options?.final === true) {
+      state.sealed = true
+      if (openThinking.get(key) === state) openThinking.delete(key)
+    }
+    if (!state.running) {
+      const current = state
+      const drain = (): Promise<void> => current.running = Promise.resolve().then(async () => {
+        while (current.pending) {
+          const next = current.pending
+          current.pending = undefined
+          current.guard.signal.throwIfAborted()
+          if (current.guard.isCurrent?.() === false) break
+          const label = next.options?.label ?? (next.options?.final ? '🧠 思考过程' : '🧠 思考中…')
+          const block = renderThinkingBlock({ label, text: next.text, maxChars: next.options?.maxChars, expandable: next.options?.expandable, truncated: next.options?.truncated })
+          if (!block.plain) continue
+          const route = parseTelegramChatId(chatId)
+          const method = current.messageId === undefined ? 'sendMessage' : 'editMessageText'
+          const send = async () => {
+            const body = {
+              chat_id: route.chatId,
+              ...(current.messageId === undefined
+                ? (route.threadId === undefined ? {} : { message_thread_id: route.threadId })
+                : { message_id: current.messageId }),
+              text: current.plain ? block.plain : block.html,
+              ...(!current.plain ? { parse_mode: 'HTML', link_preview_options: { is_disabled: true } } : {}),
+            }
+            if (body.text === current.last) return
+            try {
+              // 思考过程是装饰性的：走单次尝试，配额不够就丢这一帧，绝不排队重试。
+              const result = await api<{ message_id: number }>(method, body, 30_000, current.guard, { bulk: true })
+              if (current.messageId === undefined) {
+                if (!Number.isSafeInteger(result?.message_id)) throw new Error('telegram thinking receipt missing')
+                current.messageId = result.message_id
+              }
+            } catch (error) {
+              // 配额不足或平台限流：思考过程是装饰性的，丢这一帧就行，不要把它变成「投递失败」。
+              if ((error as { throttled?: boolean } | undefined)?.throttled) return
+              if (Number((error as { status?: number } | undefined)?.status) === 429) return
+              if (!(method === 'editMessageText' && Number((error as { status?: number })?.status) === 400
+                && /message is not modified/i.test(error instanceof Error ? error.message : ''))) throw error
+            }
+            current.last = body.text
+          }
+          try { await send() }
+          catch (error) {
+            if ((error as { throttled?: boolean } | undefined)?.throttled) return
+            // Only a definite HTML parse rejection permits format fallback, never unknown delivery.
+            const rejected = error as { status?: number; rejected?: boolean }
+            if (current.plain || rejected?.rejected !== true || Number(rejected.status) !== 400
+              || !/can't parse entities|unsupported start tag|unsupported.*blockquote/i.test(error instanceof Error ? error.message : '')) throw error
+            current.plain = true
+            await send()
+          }
+        }
+      }).catch(error => {
+        current.failed = error
+        current.pending = undefined
+        // Keep a failed unsealed handle until final/cancel so later deltas cannot replay a creation.
+        throw error
+      }).finally(() => {
+        current.running = undefined
+        const canceled = current.guard.signal.aborted || current.guard.isCurrent?.() === false
+        // A publisher can enqueue after the loop exits but before this finally.
+        // Restart atomically on this same state, even when a final already sealed it.
+        // Returning the new worker also keeps existing callers waiting for its drain.
+        if (!current.failed && !canceled && current.pending) return drain()
+        if (current.sealed || canceled) {
+          if (openThinking.get(key) === current) openThinking.delete(key)
+          activeThinking.delete(current)
+          current.detach()
+        }
+      })
+      drain()
+    }
+    return state.running
   }
 
   function mentioned(message: NonNullable<TgUpdate['message']>): boolean {
@@ -246,11 +594,15 @@ export function createTelegramChannel(config: TelegramConfig, log: (line: string
   async function pollLoop(): Promise<void> {
     while (!stopped) {
       try {
-        const updates = await api<TgUpdate[]>('getUpdates', {
+        // Bound the complete fetch + JSON await even if a transport ignores abort.
+        // This attempt-local signal also cancels the request, never its parent lifecycle.
+        // Late results/rejections are observed by fileOperation but cannot reach dispatch.
+        const signal = timeoutSignal(POLL_REQUEST_TIMEOUT_MS, lifecycle?.signal)
+        const updates = await fileOperation(api<TgUpdate[]>('getUpdates', {
           offset,
           timeout: 25,
           allowed_updates: ['message', 'callback_query'],
-        }, 35_000)
+        }, POLL_REQUEST_TIMEOUT_MS, { signal }), signal)
         lastError = ''
         for (const update of updates) {
           if (stopped) break
@@ -281,9 +633,14 @@ export function createTelegramChannel(config: TelegramConfig, log: (line: string
             continue
           }
           const direct = message.chat.type === 'private'
-          let addressed = direct
-            || String(message.reply_to_message?.from?.id ?? '') === botId
-            || mentioned(message)
+          let addressed = isInboundAddressed({
+            direct,
+            chatId: message.chat.id,
+            replyToBot: String(message.reply_to_message?.from?.id ?? '') === botId,
+            mentioned: mentioned(message),
+            policy: config.mentionPolicy,
+            freeChatGroups: config.freeChatGroups,
+          })
           let deliveries = [update]
           if (!direct && message.media_group_id && message.from?.id) {
             const now = Date.now()
@@ -337,6 +694,7 @@ export function createTelegramChannel(config: TelegramConfig, log: (line: string
               kind: direct ? 'dm' : 'group',
               addressed,
               messageId: String(delivery.update_id),
+              platformMessageId: String(message.message_id),
             })
           }
         }
@@ -344,7 +702,29 @@ export function createTelegramChannel(config: TelegramConfig, log: (line: string
         lastError = error instanceof Error ? error.message : String(error)
         log(`[telegram] 轮询错误: ${lastError}`)
         if (stopped) break
-        await sleepWithSignal(3000, lifecycle?.signal).catch(() => undefined)
+        // 409 是「同一个 bot token 还有另一个实例在 getUpdates」：3s 一次的抢轮询只会放大冲突，
+        // 也把真正的原因淹在日志里。退到 15s 复查，等另一个实例自己让出。
+        const conflicting = /Conflict|terminated by other getUpdates/i.test(lastError)
+        await sleepWithSignal(conflicting ? 15_000 : 3000, lifecycle?.signal).catch(() => undefined)
+      }
+    }
+  }
+
+  /**
+   * 轮询外层看护：pollLoop 内部已按 3s 重试常规网络抖动，
+   * 这里只兜住循环自身意外退出的情况——否则 channels.json 里会一直显示「轮询中」，
+   * 实际却再也没有 getUpdates 在跑。
+   */
+  async function supervisePoll(): Promise<void> {
+    while (!stopped) {
+      try {
+        await pollLoop()
+        return
+      } catch (error) {
+        if (stopped) return
+        lastError = error instanceof Error ? error.message : String(error)
+        log(`[telegram] 轮询循环退出: ${lastError}，5s 后重启`)
+        await sleepWithSignal(5000, lifecycle?.signal).catch(() => undefined)
       }
     }
   }
@@ -353,8 +733,13 @@ export function createTelegramChannel(config: TelegramConfig, log: (line: string
     id: 'telegram',
     label: 'Telegram',
     maxMessageLength: 4000,
+    /** 占位消息支持顶部状态行（思考 / 工具进度），网关据此推送中间态。 */
+    replyStatus: true,
+    interactionRetryRequiresDefinite: true,
     async start() {
+      clearThinking()
       albumAccess.clear()
+      rateLimitedUntil.clear()
       lifecycle?.abort()
       lifecycle = new AbortController()
       stopped = false
@@ -364,12 +749,13 @@ export function createTelegramChannel(config: TelegramConfig, log: (line: string
       const hook = await api<{ url?: string }>('getWebhookInfo', {})
       if (hook.url) throw Object.assign(new Error('该 Telegram 机器人已配置 Webhook，请先在原服务中移除。'), { code: 'webhook-configured' })
       log('[telegram] 开始长轮询')
-      pollTask = pollLoop().catch((error) => {
+      pollTask = supervisePoll().catch((error) => {
         if (!stopped) log(`[telegram] 轮询循环退出: ${error instanceof Error ? error.message : String(error)}`)
       })
     },
     async stop() {
       stopped = true
+      clearThinking()
       albumAccess.clear()
       lifecycle?.abort()
       await pollTask?.catch(() => undefined)
@@ -383,13 +769,21 @@ export function createTelegramChannel(config: TelegramConfig, log: (line: string
       await sendMessageText(chatId, text)
     },
     async sendFile(chatId, file, signal) {
+      if (stopped) throw new DOMException('Telegram channel stopped', 'AbortError')
       const route = parseTelegramChatId(chatId)
-      const form = fileForm(file, 'document')
-      form.append('chat_id', String(route.chatId))
-      if (route.threadId !== undefined) {
-        form.append('message_thread_id', String(route.threadId))
-      }
-      await fileRequest(`${API}/bot${token}/sendDocument`, { method: 'POST', body: form, signal: timeoutSignal(120_000, AbortSignal.any([...(signal ? [signal] : []), ...(lifecycle ? [lifecycle.signal] : [])])) }, fetchTelegram)
+      await retryTelegram(async attemptSignal => {
+        if (stopped) throw new DOMException('Telegram channel stopped', 'AbortError')
+        checkCooldown(route.chatId)
+        // Multipart bodies are recreated for each upload attempt; never reuse a consumed body.
+        const form = fileForm(file, 'document')
+        form.append('chat_id', String(route.chatId))
+        if (route.threadId !== undefined) form.append('message_thread_id', String(route.threadId))
+        const res = await fetchTelegram(`${API}/bot${token}/sendDocument`, {
+          // Preserve the original upload allowance; the shared signal already bounds all attempts.
+          method: 'POST', body: form, redirect: 'error', signal: attemptSignal,
+        })
+        await readApiResult('sendDocument', res, route.chatId)
+      }, { signal: AbortSignal.any([...(signal ? [signal] : []), ...(lifecycle ? [lifecycle.signal] : [])]), budgetMs: 120_000, method: 'sendDocument', log })
     },
     /**
      * 把会话标题写成话题名。只有论坛话题（话题群 / 私聊话题）有这一层级；
@@ -432,91 +826,209 @@ export function createTelegramChannel(config: TelegramConfig, log: (line: string
         await api('editMessageText', { chat_id: route.chatId, message_id: sent.message_id, text: `${text}\n\n${status}`, reply_markup: { inline_keyboard: [] } })
       } }
     },
-    typingIntervalMs: 5000,
+    typingIntervalMs: 4000,
+    typingTimeoutMs: TYPING_REQUEST_TIMEOUT_MS,
+    // 表情由机器人自己一条，设置新表情即覆盖旧的：引擎不必先撤销再设置。
+    replaceStatusReaction: true,
+    statusReactionTimeoutMs: STATUS_REACTION_TIMEOUT_MS,
+    finalStatusReactionTimeoutMs: STATUS_REACTION_FINAL_TIMEOUT_MS,
     async addStatusReaction(message, state, _label, signal) {
-      if (!message.messageId || state === 'cancelled') return
+      const target = reactionMessageId(message)
+      if (target === undefined) return
       const route = parseTelegramChatId(message.chatId)
+      const budget = isTerminalStatus(state) ? STATUS_REACTION_FINAL_TIMEOUT_MS : STATUS_REACTION_TIMEOUT_MS
+      // 取消没有对应表情：清掉机器人的表情，不留一个停在「思考中」的旧状态。
+      if (state === 'cancelled' || state === 'cleared') {
+        await setStatusReaction(route.chatId, target, [], signal, budget)
+        return
+      }
       const emoji = (state === 'success' || state === 'ended') ? '👍' : state === 'error' ? '👎' : state === 'waiting' ? '🤔' : '👀'
-      await fileRequest(`${API}/bot${token}/setMessageReaction`, {
-        method: 'POST', headers: { 'content-type': 'application/json' }, signal,
-        body: JSON.stringify({ chat_id: route.chatId, message_id: Number(message.messageId), reaction: [{ type: 'emoji', emoji }] }),
-      }, fetchTelegram)
+      await setStatusReaction(route.chatId, target, [{ type: 'emoji', emoji }], signal, budget)
       return emoji
     },
     async removeStatusReaction(message, _reaction, signal) {
+      const target = reactionMessageId(message)
+      if (target === undefined) return
       const route = parseTelegramChatId(message.chatId)
-      await fileRequest(`${API}/bot${token}/setMessageReaction`, {
-        method: 'POST', headers: { 'content-type': 'application/json' }, signal,
-        body: JSON.stringify({ chat_id: route.chatId, message_id: Number(message.messageId), reaction: [] }),
-      }, fetchTelegram)
+      await setStatusReaction(route.chatId, target, [], signal)
     },
-    async sendAction(chatId) {
+    async sendAction(chatId, _action, signal) {
+      signal?.throwIfAborted()
+      const route = parseTelegramChatId(chatId)
+      // 只受 typing 自己的短冷却约束：正文 / 编辑被限流时，「正在输入」仍要照发，
+      // 否则同聊天的一次 40 秒 429 就能让它整段消失。typing 自己吃到 429 才退避。
+      const chatKey = String(route.chatId)
+      if ((typingCooldownUntil.get(chatKey) ?? 0) > Date.now()) return
+      typingCooldownUntil.delete(chatKey)
+      const threadParam = route.threadId !== undefined ? { message_thread_id: route.threadId } : {}
+      const started = Date.now()
+      try {
+        await api('sendChatAction', { chat_id: route.chatId, ...threadParam, action: 'typing' }, TYPING_REQUEST_TIMEOUT_MS, signal ? { signal } : undefined)
+        typingFailureStreak = 0
+        if (!typingConfirmed) { typingConfirmed = true; log('[telegram] typing 心跳已送达') }
+      } catch (error) {
+        const status = Number((error as { status?: unknown } | undefined)?.status)
+        const retryAfterMs = Number((error as { retryAfterMs?: unknown } | undefined)?.retryAfterMs)
+        if (status === 429) {
+          const wait = Math.min(Math.max(1000, Number.isFinite(retryAfterMs) ? retryAfterMs : 0), TYPING_COOLDOWN_MAX_MS)
+          typingCooldownUntil.set(chatKey, Date.now() + wait)
+        }
+        const safeStatus = Number.isFinite(status) ? ` status=${status}` : ''
+        // 每次 pulse 都失败时只记第一条：可观测，又不至于把日志刷满。
+        if (typingFailureStreak++ === 0) log(`[telegram] typing failed${safeStatus} durationMs=${Math.max(0, Date.now() - started)}`)
+        throw error
+      }
+    },
+    async beginReply(chatId, initial = '…'): Promise<ReplyStream & { detach(): void }> {
       const route = parseTelegramChatId(chatId)
       const threadParam = route.threadId !== undefined ? { message_thread_id: route.threadId } : {}
-      await api('sendChatAction', { chat_id: route.chatId, ...threadParam, action: 'typing' }).catch(() => undefined)
-    },
-    async beginReply(chatId): Promise<ReplyStream> {
-      const route = parseTelegramChatId(chatId)
-      const threadParam = route.threadId !== undefined ? { message_thread_id: route.threadId } : {}
-      const first = await api<{ message_id: number }>('sendMessage', { chat_id: route.chatId, ...threadParam, text: '…' })
-      let last = '…'
-      let timer: ReturnType<typeof setTimeout> | undefined
-      let pending: string | undefined
-      let inflight = Promise.resolve()
+      // 每个聊天只保留一条「还没收口」的回复消息。编排层偶尔会把同一步拆成
+      // 多次开流，若每次都 sendMessage，聊天里就会一条条刷「第 N 步」。
+      let track = openReplies.get(chatId)
+      if (track?.closed) {
+        openReplies.delete(chatId)
+        track = undefined
+      }
+      if (track) {
+        if (!track.reused) {
+          track.reused = true
+          log(`[telegram] 复用未收口的回复消息 ${track.messageId}`)
+        }
+      } else {
+        // 空首屏会被 Bot API 拒绝，统一兜底成省略号。
+        const firstText = initial || '…'
+        const opening = {}
+        openingReplies.set(chatId, opening)
+        let first: { message_id: number }
+        try {
+          first = await api<{ message_id: number }>('sendMessage', { chat_id: route.chatId, ...threadParam, text: firstText })
+        } catch (error) {
+          if (openingReplies.get(chatId) === opening) openingReplies.delete(chatId)
+          throw error
+        }
+        track = {
+          messageId: first.message_id,
+          body: '',
+          status: '',
+          last: firstText,
+          timer: undefined,
+          pendingBody: undefined,
+          inflight: Promise.resolve(),
+          closed: false,
+          reused: false,
+        }
+        if (openingReplies.get(chatId) === opening) {
+          openingReplies.delete(chatId)
+          openReplies.set(chatId, track)
+        }
+      }
+      const current = track
+      const close = () => {
+        current.closed = true
+        if (openReplies.get(chatId) === current) openReplies.delete(chatId)
+      }
+      /** 状态行在上、正文在下，合成同一条消息；状态为空时只剩正文。 */
+      const compose = (nextBody: string) => {
+        const head = current.status.trim()
+        const text = head ? (nextBody ? `${head}\n\n${nextBody}` : head) : nextBody
+        return [...(text || '')].slice(0, 4000).join('') || '…'
+      }
 
-      const flush = async (text: string, allowSend: boolean) => {
-        const next = [...text].slice(0, 4000).join('') || '…'
-        if (next === last) return
+      const flush = async (nextBody: string, allowSend: boolean) => {
+        const next = compose(nextBody)
+        if (next === current.last) return
         // last 只在发送成功后更新：失败时保留旧值，finish 才能靠 sendMessage 兜底送出全文
         try {
           const markdown = richDisabled ? undefined : toTelegramRichMarkdown(next)
           if (markdown !== undefined) {
             try {
-              await api('editMessageText', { chat_id: route.chatId, message_id: first.message_id, rich_message: { markdown } })
-              last = next
+              await api('editMessageText', { chat_id: route.chatId, message_id: current.messageId, rich_message: { markdown } })
+              current.last = next
               return
             } catch (error) {
-              // 富文本被拒就退回纯文本编辑；确认方法不可用后不再重试。
-              if (richUnsupported(error)) richDisabled = true
-              else if (!(error instanceof Error && error.message.includes('message is not modified'))) {
-                await api('editMessageText', { chat_id: route.chatId, message_id: first.message_id, text: next })
-                last = next
+              // A confirmed no-op is success; only rich-format rejection permits plain fallback.
+              if (error instanceof Error && error.message.includes('message is not modified')) {
+                current.last = next
                 return
               }
+              if ((error as { rejected?: boolean })?.rejected !== true
+                || ![400, 404].includes(Number((error as { status?: number }).status))) throw error
+              if (richUnsupported(error)) richDisabled = true
             }
           }
-          await api('editMessageText', { chat_id: route.chatId, message_id: first.message_id, text: next })
-          last = next
+          await api('editMessageText', { chat_id: route.chatId, message_id: current.messageId, text: next })
+          current.last = next
         } catch (error) {
           const detail = error instanceof Error ? error.message : String(error)
           if (detail.includes('message is not modified')) {
-            last = next
+            current.last = next
             return
           }
           if (!allowSend) return
+          // Only a definitively uneditable/deleted placeholder justifies creating a new message.
+          // Exhausted transport retries, cancellation and auth errors must not start a new budget.
+          if (stopped || (error as { rejected?: boolean })?.rejected !== true
+            || Number((error as { status?: number }).status) !== 400
+            || !/message to edit not found|message can(?:not|'t) be edited|message_id_invalid/i.test(detail)) throw error
           await sendMessageText(chatId, next)
-          last = next
+          current.last = next
         }
       }
 
+      const schedule = (nextBody: string) => {
+        current.pendingBody = nextBody
+        if (current.timer) return
+        current.timer = setTimeout(() => {
+          current.timer = undefined
+          const next = current.pendingBody
+          current.pendingBody = undefined
+          if (next !== undefined) current.inflight = current.inflight.then(() => flush(next, false))
+        }, 400)
+      }
+
       return {
+        seal() {
+          // Taken by the hub for final delivery: reserve this message for this handle only.
+          // Unlike detach(), sealing must not close it before its original finish().
+          if (openReplies.get(chatId) === current) openReplies.delete(chatId)
+        },
+        detach() {
+          // 已排队的正文仍需写入旧消息，只解除复用，避免新回合覆盖它。
+          close()
+        },
         async update(text) {
-          pending = text
-          if (timer) return
-          timer = setTimeout(() => {
-            timer = undefined
-            const next = pending
-            pending = undefined
-            if (next !== undefined) inflight = inflight.then(() => flush(next, false))
-          }, 400)
+          if (current.closed) return
+          current.body = text
+          schedule(text)
+        },
+        /** 只改顶部状态行，正文保持累积值；空串表示清除状态。 */
+        async setStatus(text) {
+          if (current.closed) return
+          current.status = text ?? ''
+          schedule(current.body)
+        },
+        /** 新回合接管时删掉还没写正文的占位，别留下一条停在原地的状态消息。 */
+        async discard() {
+          if (current.closed) return
+          close()
+          if (current.timer) {
+            clearTimeout(current.timer)
+            current.timer = undefined
+          }
+          await current.inflight.catch(() => undefined)
+          await api('deleteMessage', { chat_id: route.chatId, message_id: current.messageId }).catch(() => undefined)
         },
         async finish(text) {
-          if (timer) {
-            clearTimeout(timer)
-            timer = undefined
+          if (current.closed) throw new Error('telegram reply stream is closed')
+          close()
+          if (current.timer) {
+            clearTimeout(current.timer)
+            current.timer = undefined
           }
-          await inflight.catch(() => undefined)
-          const chars = [...(text || pending || last)]
+          await current.inflight.catch(() => undefined)
+          // 收口只留正文：状态行不能跟着最终回复一起留在聊天里。
+          current.status = ''
+          const chars = [...(text || current.body || current.pendingBody || '')]
           await flush(chars.slice(0, 4000).join(''), true)
           // 首段更新原气泡，剩余正文依次发送；全部确认后上层才将完整正文记为已送达。
           for (let offset = 4000; offset < chars.length; offset += 4000) {
@@ -525,6 +1037,7 @@ export function createTelegramChannel(config: TelegramConfig, log: (line: string
         },
       }
     },
+    sendThinking: publishThinking,
     setMessageHandler(h) { handler = h },
     setTopicEditHandler(h) { onTopicEdited = h },
     async diagnose(signal) {

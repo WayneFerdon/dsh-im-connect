@@ -52,11 +52,9 @@ test('真实 Cordis Context 下能 apply：挂上 fork 的 API 前缀、建自�
   // apply 的返回值会被宿主丢弃，卸载走 ctx.effect 的副作用；这里只验证启动。
   apply(ctx, Config({ stateDir, notifyNonIm: false }))
 
-  // 静态路由：在线更新；前缀路由：管理 API。
-  const exact = routes.filter(route => route.kind === 'exact').map(route => route.path)
+  // 上游 v1.0.31 起移除了在线更新器：只剩管理 API 的前缀路由。
   const prefixes = routes.filter(route => route.kind === 'prefix').map(route => route.path)
   assert.deepEqual(prefixes, [API_BASE], '管理 API 必须挂在 fork 自己的前缀上')
-  assert.ok(exact.includes(`/api/michengai/${PACKAGE_NAME}/update`), '更新端点也要用 fork 包名')
   assert.ok(!routes.some(route => String(route.path).includes('dsh-im-connect') && !String(route.path).includes(PACKAGE_NAME)), '不能残留上游路径')
 
   // 日志由异步队列追加，两行可能先后落盘：等「apply 完成」出现，而不是只等文件存在。

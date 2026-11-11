@@ -95,6 +95,31 @@ export class SessionRouter {
     }
   }
 
+  /**
+   * 记录一次入站用户消息的时间，供空闲换会话判断；只更新时间戳，不改绑定关系。
+   *
+   * @param at 消息到达时间，测试可显式指定。
+   */
+  touch(channelId: ChannelInstanceId, kind: ChatKind, chatId: string, at = Date.now()): void {
+    const key = sessionKeyOf(channelId, kind, chatId)
+    const record = this.store.get(key)
+    if (!record || record.detached) return
+    this.store.upsert(key, { ...record, lastInboundAt: at })
+  }
+
+  /**
+   * 距最近一次入站消息的毫秒数。
+   *
+   * 没有登记时返回 0：未知状态不能当成「很久没说话」，否则会把正在进行的对话换掉。
+   * 旧数据没有时间戳时以 `updatedAt` 作为下界。
+   */
+  idleMs(channelId: ChannelInstanceId, kind: ChatKind, chatId: string, now = Date.now()): number {
+    const record = this.store.get(sessionKeyOf(channelId, kind, chatId))
+    if (!record) return 0
+    const at = record.lastInboundAt ?? Date.parse(record.updatedAt)
+    return Number.isFinite(at) ? Math.max(0, now - at) : 0
+  }
+
   bindingForSession(sessionId: string): ChatBinding | undefined {
     for (const item of this.live.values()) {
       if (item.sessionId === sessionId) return item
@@ -202,6 +227,24 @@ export class SessionRouter {
 
   async rotate(channelId: ChannelInstanceId, kind: ChatKind, chatId: string, title: string, options?: { cwd?: string; signal?: AbortSignal }): Promise<ChatBinding> {
     return this.channelOperations.run(channelId, () => this.rotateNow(channelId, kind, chatId, title, options))
+  }
+
+  /**
+   * 仅当聊天空闲超过阈值时才轮换；在渠道串行锁内复检，避免并发消息导致多次轮换。
+   * 如果不满足超时条件，返回 undefined。
+   */
+  async rotateIfIdle(
+    channelId: ChannelInstanceId,
+    kind: ChatKind,
+    chatId: string,
+    title: string,
+    limitMs: number,
+    options?: { cwd?: string; signal?: AbortSignal },
+  ): Promise<ChatBinding | undefined> {
+    return this.channelOperations.run(channelId, async () => {
+      if (this.idleMs(channelId, kind, chatId) <= limitMs) return undefined
+      return this.rotateNow(channelId, kind, chatId, title, options)
+    })
   }
 
   private async rotateNow(channelId: ChannelInstanceId, kind: ChatKind, chatId: string, title: string, options?: { cwd?: string; signal?: AbortSignal }): Promise<ChatBinding> {
@@ -469,7 +512,7 @@ export class SessionRouter {
 
   private async create(channelId: ChannelInstanceId, kind: ChatKind, chatId: string, title: string, cwd?: string, signal?: AbortSignal): Promise<ChatBinding> {
     const key = sessionKeyOf(channelId, kind, chatId)
-    const sessionId = createImSessionId(channelId, kind, chatId)
+    const sessionId = createImSessionId()
     const config = { ...this.resolveConfig(channelId), ...(cwd ? { cwd } : {}) }
     const handle = await this.createHandle(sessionId, channelId, config)
     try {

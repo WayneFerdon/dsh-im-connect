@@ -10,7 +10,6 @@ import { assistantText } from './assistant-text.js'
 import type { Choice } from './choices.js'
 import { replyText, withReplyLocale } from './command-locale.js'
 import { DetailModeStore } from './detail-mode.js'
-import { toolResultFailed } from './file-delivery.js'
 import { readSessionTitle } from './session-title.js'
 import type { ChannelAdapter, NotificationMode } from './types.js'
 
@@ -236,6 +235,12 @@ export function turnEndReasonLabel(reason: unknown): string {
   const kind = typeof record.kind === 'string' && record.kind.trim() ? record.kind.trim() : '未知'
   const cause = typeof record.reason?.kind === 'string' && record.reason.kind.trim() ? `/${record.reason.kind.trim()}` : ''
   return `${kind}${cause}`
+}
+
+/** V4 把 isError 放到 message 上；旧日志仍在 tool-result 内容块上。（上游 v1.0.35 从 file-delivery 移除，fork 详细模式的工具轨迹仍需要。） */
+function toolResultFailed(data: any): boolean {
+  if (data?.message?.isError === true) return true
+  return data?.message?.content?.[0]?.isError === true
 }
 
 function reasonText(raw: unknown): string | undefined {
