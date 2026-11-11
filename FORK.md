@@ -1,6 +1,6 @@
 # Fork 说明：QQ 主动推送 + 被动推送
 
-本仓库是 [`MichengAI/dsh-im-connect`](https://github.com/MichengAI/dsh-im-connect) 的 fork（基线 v1.0.18），
+本仓库是 [`MichengAI/dsh-im-connect`](https://github.com/MichengAI/dsh-im-connect) 的 fork（基线 v1.0.35），
 fork 地址：[`WayneFerdon/dsh-im-connect`](https://github.com/WayneFerdon/dsh-im-connect)。
 fork 只做一件事：**让 QQ 渠道像 `dsh-plugin-tlnotify` 那样同时具备主动推送与被动推送，并把两者按会话来源分工。**
 
@@ -49,7 +49,8 @@ fork 只做一件事：**让 QQ 渠道像 `dsh-plugin-tlnotify` 那样同时具�
 | 非 IM 发起（网页、桌面端） | **主动推送优先** | 不带 `msg_id` 直接发；回合收口、失败、停止、等待审批/回答各推一条 |
 | 非 IM 会话，主动推送被拒 | **回退被动回复** | 借用该聊天最近一条入站消息的 `msg_id`（4.5 分钟内、且这条消息的被动回复没用满 4 次） |
 | 两条通路都不可用 | 放弃并记日志 | `/notify` 可看到最近失败原因；不重试，不猜「可能已送达」 |
-| **权限/提权审批的提示** | **原生提示照常出现** | 与 tlnotify 一致：先 `next()` 把宿主自己的审批弹窗放出来，IM 只是并行通路；谁先给出结论用谁，IM 先答时把原生弹窗撤掉 |
+| **IM 会话的审批提示** | **只在 IM 里出** | 与上游同语义：不并行原生弹窗；投递失败即拒绝，5 分钟无回答收口为取消 |
+| **非 IM 会话的审批提示** | **原生提示照常出现** | 与 tlnotify 一致：`next()` 把宿主自己的审批弹窗放出来，通知上并行挂按钮；谁先给出结论用谁，IM 先答时把原生弹窗撤掉 |
 | **IM 内的菜单 / 审批 / 提问** | **原生按钮（QQ 内联键盘）** | `/menu`、会话/模型选择、审批、提问都带按钮；点击走 `INTERACTION_CREATE` 回调，旧版客户端回退为回复序号或文字 |
 
 流程示意：
@@ -94,10 +95,12 @@ QQ 的主动消息需要机器人拿到权限，且用户在客户端里允许�
 
 几条刻意的取舍：
 
-- **等待审批可以点按钮，不必回文字也不用开网页（v1.10）**。以前非 IM 会话的审批（提权、工具调用）
-  只推一条 `[等待审批] …` 然后 `next()` 把决定整个交回网页——人在 QQ 前只能干等。现在与 tlnotify 的
-  `InteractionBridge` 同一手法：通知上挂「批准一次 / 拒绝」两颗按钮，点了就在 IM 里结算宿主的
-  `approval/request`（`holdRemoteSignal` 撤掉原生提示），网页那边先答也一样算数，谁先答用谁。
+- **等待审批可以点按钮，不必回文字也不用开网页（v1.10，v1.11 缩小范围）**。以前非 IM 会话的审批
+  （提权、工具调用）只推一条 `[等待审批] …` 然后 `next()` 把决定整个交回网页——人在 QQ 前只能干等。
+  现在与 tlnotify 的 `InteractionBridge` 同一手法：通知上挂「批准一次 / 拒绝」两颗按钮，点了就在
+  IM 里结算宿主的 `approval/request`（`holdRemoteSignal` 撤掉原生提示），网页那边先答也一样算数，
+  谁先答用谁。**v1.11.0 起这条只适用于非 IM 会话**：IM 绑定会话的审批回到上游语义（提示只在 IM 出，
+  不并行原生弹窗），理由是上游整套交付守护测试钉死了那套行为。
   只在**私聊**目标上挂：群聊拿不到点击者身份，挂上等于人人可批，那种情况退回原来的纯文字提醒。
   详情再长也不会把按钮挤没——正文先分片发完，最后一屏做成卡片（以前整卡超长就直接没有按钮）。
 
@@ -124,12 +127,12 @@ QQ 的主动消息需要机器人拿到权限，且用户在客户端里允许�
   而跳过，于是「运行失败」看起来像没被监听到。`completed` 仍然安静（工具回合不刷屏），
   `aborted` 也不补——那多半就是 QQ 里的 `/stop`，命令本身已经回过话。
 
-- **审批不再吞掉原生提示**。上游注册成 `prepend` 且不调 `next()`，结果网页上的审批弹窗整个消失，
-  只能去 IM 点。本 fork 改成 tlnotify 的做法：`next()` 先把原生提示放出来，IM 并行发一份；
-  网页先答就收掉 IM 卡片并回一句「该审批已在网页处理」，IM 先答则 abort 掉原生提示的 signal。
-  IM 侧 5 分钟没回只是不再接受这边的回答，不再把审批判成取消。
-- **非 IM 会话仍然只提醒**。没有对话上下文，接管只会让网页审批莫名卡住；所以只推一条通知，
-  决定仍在网页上做。
+- **非 IM 会话的审批不再吞掉原生提示**（v1.11 起仅限这条路径）。上游注册成 `prepend` 且不调
+  `next()`，网页上的审批弹窗整个消失、只能去 IM 点。fork 在非 IM 会话上改成 tlnotify 的做法：
+  `next()` 先把原生提示放出来，通知上并行挂一份按钮；网页先答就收掉 IM 卡片并回一句
+  「该审批已在网页处理」，IM 先答则 abort 掉原生提示的 signal。
+  **IM 绑定会话**则与上游一致：提示只在 IM 出，不并行原生弹窗（`tests/telegram-interaction-retry` 等
+  上游交付守护测试盯着这条）。
 - **提问仍然由 IM 接管**（未改动）。问题是一次交互对话，网页与 IM 同时收答案容易出现两套状态；
   真要在网页答，可以在那里重新发起。
 - **完成等一拍，失败立刻发**。回合结束后压 1.2 秒再发；这期间会话开了新轮就作废（连发几条消息
@@ -316,10 +319,25 @@ IM 会话的投递路径、交付记录、`/delivery` 补发、话题命名等�
 | 上游版本 | 合入到 | 内容 |
 | --- | --- | --- |
 | v1.0.18 | v1.10.4 | 区分 `max-tokens` 与用户取消：进度卡片不再一律显示 🚫已取消（有内容未全部送达时才 ❌处理失败，否则 ✅已结束），收口文案改为「本次处理已达到输出长度上限…可发送「继续」接续生成。」；`assets/icon.svg` 作为插件图标 |
+| v1.0.19–1.0.35 | v1.11.0 | 分段回复（`segments.ts`，QQ 开放，账号级开关+随机间隔）；思考过程折叠（Telegram `sendThinking`）；空闲换会话；IM 会话 id 统一为 `dsh-im-session-<UUID>`（保留 `im:` legacy 解析）；交付守护（未认领回合守护、收口串行化 `KeyedSerialQueue`、`requiresDefinite`/`cardUnknown` 重试判定）；文件投递严格对齐宿主 tool-present；任务树过滤（`taskTreeSessions`）；**API 前缀迁到 `/api/michengai/<name>` 命名空间**；**移除在线更新器**（`plugin-updater.ts` 与设置页更新 UI 一并删除）；客户端 8 语言 i18n；Telegram 约 20 项修复（重试、冷却、占位清理、群触发策略、折叠思考） |
 
 `max-tokens` 这个修法与本 fork 的 v1.9.0 兜底是**互补的两条出口**，同一轮只会走一条：
 这一轮有 IM 进度卡片时由上游收口文案负责（卡片存在 → 兜底不介入）；没有卡片时
 （例如从网页发起、会话却绑着 IM）由 fork 的兜底补一条 `[达到上限]`。
+
+**v1.11.0 起 fork 与上游对齐、不再分歧的两处**：
+
+1. **IM 绑定会话的审批**回到上游语义——提示只在 IM 里出（不并行原生弹窗），投递失败即 `rejected`，
+   IM 提示超时即 `cancelled`。原先「原生提示与 IM 并行、谁先答算谁」只保留在**非 IM 会话**的
+   bridge 路径（`bridgeRemoteApproval`：通知挂按钮 + 原生提示并行 + `holdRemoteSignal` 撤弹窗）。
+   理由：上游 v1.0.19 起有整套交付守护测试（`tests/telegram-interaction-retry.test.mjs` 等）
+   钉死这套语义，fork 侧分歧只有 3 条自写测试，维护成本不对等。
+2. **`user-questions/request` 钩子不兜底**：该通路用 `throw` 回答宿主「IM 里问不了」，
+   兜底成 `next()` 会把控制流吞掉。审批钩子仍保留 `.catch(() => next())`（审批不靠异常表达拒绝）。
+
+**身份跟随上游变更**：`API_BASE` 改为 `/api/michengai/dsh-im-connect-fork`；在线更新器删除后
+`UPDATE_ENDPOINT` 与 `scripts/fork-identity.mjs` 的更新端点规则一并移除；客户端 8 语言后
+`settings.label`/`settings.title` 不再相邻，改为 4 条独立的可选改写（中英各两条）。
 
 ## 6. 安装与升级
 
@@ -351,8 +369,8 @@ dsh plugin --profile desktop add file:<绝对路径>/dsh-im-connect-fork-1.4.0.t
   `receiveEnabled: true`。
 - **状态不共享**：fork 从空配置开始，不会去读上游的 `channels.json`。要把现有账号迁过来：
   `cp ~/.dsh/dsh-im-connect/channels.json ~/.dsh/dsh-im-connect-fork/`，然后在新面板里确认接收开关。
-- **在线更新默认关闭**：本包没有发布到 npm，打开只会一直「检查失败」。需要时在 profile 补丁里写
-  `updater: true`。
+- **没有在线更新**：上游 v1.0.31 起删除了更新器（`plugin-updater.ts` 与设置页更新 UI），fork 跟随；
+  升级靠替换源码目录后 `npm run build`。
 - 仓库已包含构建产物 `lib/`，宿主直接加载它；改完源码务必重新 `npm run build`。
 - 从源码目录安装时 pnpm 用**硬链接**把文件挂进 profile：`npm run build` 之后已安装的插件立刻是新代码，
   不必重装。只有**新增**文件（例如新模块）才需要再跑一次 `dsh plugin add`，否则 profile 里没有那个文件。
