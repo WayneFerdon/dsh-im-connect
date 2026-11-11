@@ -309,28 +309,38 @@ export class ImEngine {
     if (typeof on === 'function') {
       for (const kind of ['inserted', 'claimed', 'discarded']) {
         this.disposeEvents.push(on(`agent/inbox/${kind}`, (...args: unknown[]) => {
-          const payload = args[0] as Parameters<ProgressTracker['inbox']>[1]
-          if (kind === 'claimed' && Number.isSafeInteger(payload.turn)) {
-            const id = String(payload.agent?.session?.id ?? payload.agent?.id ?? '')
-            this.deferred.claim(id, payload.turn!, payload.message?.source?.rpcId ?? payload.message?.id ?? '')
-          }
-          this.progress.inbox(kind, payload)
+          this.guard(`agent/inbox/${kind}`, () => {
+            const payload = args[0] as Parameters<ProgressTracker['inbox']>[1]
+            if (!payload) return
+            if (kind === 'claimed' && Number.isSafeInteger(payload.turn)) {
+              const id = String(payload.agent?.session?.id ?? payload.agent?.id ?? '')
+              this.deferred.claim(id, payload.turn!, payload.message?.source?.rpcId ?? payload.message?.id ?? '')
+            }
+            this.progress.inbox(kind, payload)
+          })
         }, { global: true }))
       }
       this.disposeEvents.push(on('session/event', (...args: unknown[]) => {
-        void this.onSessionEvent(args[0] as { id?: string }, args[1] as { type?: string; data?: { message?: { content?: Array<{ type?: string; text?: string }> }; chunk?: { type?: string; text?: string } } })
+        this.guard('session/event', () => this.onSessionEvent(
+          args[0] as { id?: string },
+          args[1] as { type?: string; data?: { message?: { content?: Array<{ type?: string; text?: string }> }; chunk?: { type?: string; text?: string } } },
+        ))
       }, { global: true }))
       // 新版宿主将增量移出持久化事件；复用同一投递入口的绑定、准入与冷回合检查。
       this.disposeEvents.push(on('agent/assistant-stream', (...args: unknown[]) => {
-        const payload = args[0] as { agent?: { session?: { id?: string } }; frame?: { type?: string; chunk?: { type?: string; text?: string } } } | undefined
-        if (!payload?.agent?.session?.id || payload.frame?.type !== 'chunk' || !isAssistantTextDelta(payload.frame.chunk)) return
-        void this.onSessionEvent(payload.agent.session, { type: 'assistant/chunk', data: { chunk: payload.frame.chunk } })
+        this.guard('agent/assistant-stream', () => {
+          const payload = args[0] as { agent?: { session?: { id?: string } }; frame?: { type?: string; chunk?: { type?: string; text?: string } } } | undefined
+          if (!payload?.agent?.session?.id || payload.frame?.type !== 'chunk' || !isAssistantTextDelta(payload.frame.chunk)) return
+          return this.onSessionEvent(payload.agent.session, { type: 'assistant/chunk', data: { chunk: payload.frame.chunk } })
+        })
       }, { global: true }))
       this.disposeEvents.push(on('session/disposed', (...args: unknown[]) => {
-        const id = String((args[0] as { id?: string } | undefined)?.id ?? '')
-        if (id === '') return
-        this.cancelSessionInteractions(id)
-        void this.router.onHostDisposed(id)
+        this.guard('session/disposed', () => {
+          const id = String((args[0] as { id?: string } | undefined)?.id ?? '')
+          if (id === '') return
+          this.cancelSessionInteractions(id)
+          return this.router.onHostDisposed(id)
+        })
       }, { global: true }))
       // 删除流程先卸载再移除日志；完成通知后重新校验，避免留下可见但打不开的索引。
       this.disposeEvents.push(on('api-session/removed', (...args: unknown[]) => {
@@ -340,21 +350,31 @@ export class ImEngine {
           this.log(`[im-session] 清理已删除会话索引失败: ${error instanceof Error ? error.message : String(error)}`)
         })
       }, { global: true }))
+      // 审批与提问是我们插进去的一条并行通路：它自己出错时把决定权交回宿主，
+      // 而不是抛出去——抛出去的结果是整轮「运行失败」，用户连网页上的原生提示都看不到。
       this.disposeEvents.push(on('approval/request', (...args: unknown[]) => {
         const req = args[0] as ApprovalRequestLike
         const next = args[1] as () => Promise<unknown>
-        return this.onApproval(req, next)
+        return this.onApproval(req, next).catch((error: unknown) => {
+          this.logHookFailure('approval/request', error)
+          return next()
+        })
       }, { global: true, prepend: true }))
       this.disposeEvents.push(on('user-questions/request', (...args: unknown[]) => {
         const req = args[0] as UserQuestionRequestLike
         const next = args[1] as () => Promise<UserQuestionAnswer>
-        return this.onUserQuestions(req, next)
+        return this.onUserQuestions(req, next).catch((error: unknown) => {
+          this.logHookFailure('user-questions/request', error)
+          return next()
+        })
       }, { global: true, prepend: true }))
       this.disposeEvents.push(on('internal/service', (...args: unknown[]) => {
-        if (args[0] === 'userQuestions' && this.installLegacyUserQuestionService(args[1])) {
-          if (this.legacyServiceTimer) clearTimeout(this.legacyServiceTimer)
-          this.legacyServiceTimer = undefined
-        }
+        this.guard('internal/service', () => {
+          if (args[0] === 'userQuestions' && this.installLegacyUserQuestionService(args[1])) {
+            if (this.legacyServiceTimer) clearTimeout(this.legacyServiceTimer)
+            this.legacyServiceTimer = undefined
+          }
+        })
       }, { global: true }))
     }
     if (!this.installLegacyUserQuestionService()) this.scheduleLegacyUserQuestionService()
@@ -1389,8 +1409,32 @@ export class ImEngine {
     return lines.join('\n')
   }
 
-  private onSessionEvent(session: DeliverySession, event: { type?: string; surfaceOp?: unknown; data?: any }): Promise<void> {
-    const id = String(session.id ?? '')
+  /**
+   * 跑一段宿主钩子，出错只记日志、不向上抛。
+   *
+   * 这些钩子（会话事件、收件箱、增量流、会话销毁）只服务通知与进度显示，
+   * 出错绝不该影响正在跑的那一轮——宿主会把钩子抛出的异常算成「本轮运行失败」，
+   * 用户看到的只是一句 `Cannot read properties of undefined (reading 'length')`，
+   * 既不知道是我们，也没法继续任务。日志里带截断的堆栈，下次才查得动。
+   */
+  private guard(label: string, run: () => unknown): void {
+    try {
+      const result = run()
+      if (result instanceof Promise) result.catch(error => this.logHookFailure(label, error))
+    } catch (error) {
+      this.logHookFailure(label, error)
+    }
+  }
+
+  private logHookFailure(label: string, error: unknown): void {
+    const detail = error instanceof Error ? `${error.name}: ${error.message}` : String(error)
+    const stack = error instanceof Error && error.stack
+      ? ` | ${error.stack.split('\n').slice(1, 5).map(line => line.trim()).join(' <- ')}`
+      : ''
+    this.log(`[hook] ${label} 处理失败（已忽略，不影响本轮）：${detail}${stack}`)
+  }
+
+  private onSessionEvent(session: DeliverySession, event: { type?: string; surfaceOp?: unknown; data?: any }): Promise<void> {    const id = String(session.id ?? '')
     // 非 IM 会话的动态在这里收口；已有 IM 绑定的会话继续走下面的被动回复。
     this.notifier?.observe(session, event)
     if (event.type === 'turn/start' && Number.isSafeInteger(event.data?.turn)) {

@@ -191,6 +191,16 @@ export declare class ImEngine {
      */
     private runInteraction;
     private approvalPrompt;
+    /**
+     * 跑一段宿主钩子，出错只记日志、不向上抛。
+     *
+     * 这些钩子（会话事件、收件箱、增量流、会话销毁）只服务通知与进度显示，
+     * 出错绝不该影响正在跑的那一轮——宿主会把钩子抛出的异常算成「本轮运行失败」，
+     * 用户看到的只是一句 `Cannot read properties of undefined (reading 'length')`，
+     * 既不知道是我们，也没法继续任务。日志里带截断的堆栈，下次才查得动。
+     */
+    private guard;
+    private logHookFailure;
     private onSessionEvent;
     private processSessionEvent;
     /**

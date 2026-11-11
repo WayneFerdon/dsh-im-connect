@@ -250,3 +250,26 @@ test('审批详情再长也留着按钮：正文先分片发完，最后一屏�
   assert.match(cards[0].text, /请精准回复/, '最后一屏带着作答提示进卡片')
   assert.ok([...cards[0].text].length <= 1500, '卡片正文不超渠道上限')
 })
+
+test('会话事件钩子抛错不外泄：只记一行带堆栈的日志，不让宿主把整轮跑成失败', async (t) => {
+  const { engine, handlers, logs, sessionId } = makeFailingEngine(t)
+  // 模拟通知器里的意外异常（例如某个字段缺失导致的 reading 'length'）。
+  const original = engine.notifier
+  engine.notifier = { observe() { throw new Error("Cannot read properties of undefined (reading 'length')") } }
+  t.after(() => { engine.notifier = original; engine.dispose() })
+  const dispatch = handlers['session/event']
+  assert.equal(typeof dispatch, 'function', '引擎必须注册全局会话事件钩子')
+  assert.doesNotThrow(() => dispatch({ id: sessionId }, { type: 'turn/start', data: { turn: 1 } }))
+  assert.ok(logs.some(line => line.includes('[hook]') && line.includes("reading 'length'")), '异常要留下可定位的日志')
+})
+
+test('审批钩子出错时交回宿主，而不是让整轮失败', async (t) => {
+  const { engine, handlers, sessionId } = makeFailingEngine(t)
+  t.after(() => engine.dispose())
+  engine.onApproval = async () => { throw new Error('boom') }
+  let hostCalls = 0
+  const next = async () => { hostCalls += 1; return 'allowed-once' }
+  const result = await handlers['approval/request']({ agent: { session: { id: sessionId } }, toolName: 'bash' }, next)
+  assert.equal(result, 'allowed-once', 'IM 通路坏了也不能把决定吞掉')
+  assert.equal(hostCalls, 1)
+})
