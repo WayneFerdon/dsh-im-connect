@@ -169,7 +169,10 @@ export declare class ChannelManager {
     channelSessions(): {
         id: ChannelId;
         label: string;
-        sessions: SessionRecord[];
+        sessions: Array<SessionRecord & {
+            listening: boolean;
+            responding: boolean;
+        }>;
     }[];
     /**
      * 承担非 IM 会话推送的账号。

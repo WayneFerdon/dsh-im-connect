@@ -612,18 +612,20 @@ export const commandEnglish = {
   "保存失败，请查看本机日志。": "Saving failed. Check the local logs.",
   "/notify — 监听全局/指定会话：默认监听全局，所有非 IM 会话的完成、失败与等待都推到这里；子命令：here / on / off / reset / subagent":
     "/notify — global vs. per-session listening: by default every non-IM session's completion, failure and pending prompts are pushed here; subcommands: here / on / off / reset / subagent",
-  "/disconnect（或 /detach）— 断开本聊天与全部会话/工作区的接入；之后普通消息不再提交给 DSH，重新开会话或选择会话后恢复":
-    "/disconnect (or /detach) — disconnect this chat from all sessions/workspaces; plain messages are no longer submitted to DSH until a session is started or selected again",
-  "本聊天已断开接入；发送 /new 或选择会话即可恢复。":
-    "This chat is already disconnected. Send /new or select a session to reconnect.",
+  "/disconnect（或 /detach）— 暂停响应：普通消息不再提交给 DSH，已接入的会话仍照常推送；重新开会话或选择会话后恢复":
+    "/disconnect (or /detach) — pause responding: plain messages are no longer submitted to DSH while bound sessions keep pushing; start or select a session to resume",
+  "本聊天已暂停响应；发送 /new 或选择会话即可恢复。":
+    "This chat has already paused responding. Send /new or select a session to resume.",
   "之后的普通消息不会提交给 DSH；发送 /new 或选择会话即可恢复。":
-    "Plain messages will no longer be submitted to DSH; send /new or select a session to reconnect.",
-  "已断开接入：{0} 个会话已解除，本聊天不再接收任何会话的输出。\n{1}":
-    "Disconnected: {0} session(s) unbound; this chat no longer receives output from any session.\n{1}",
-  "已断开接入：本聊天之前没有接入的会话。\n{0}":
-    "Disconnected: this chat had no bound sessions.\n{0}",
-  "接入：已断开\n普通消息不会提交给 DSH；发送 /new 或选择会话即可恢复。":
-    "Binding: disconnected\nPlain messages are not submitted to DSH; send /new or select a session to reconnect.",
+    "Plain messages will no longer be submitted to DSH; send /new or select a session to resume.",
+  "已暂停响应：{0} 个会话仍在监听，输出照常送到本聊天。\n{1}":
+    "Responding paused: {0} session(s) still listened, output keeps arriving here.\n{1}",
+  "已暂停响应：本聊天当前没有在监听的会话。\n{0}":
+    "Responding paused: this chat has no listened sessions right now.\n{0}",
+  "响应：已暂停（会话输出仍会推送）\n普通消息不会提交给 DSH；发送 /new 或选择会话即可恢复。":
+    "Responding: paused (session output still pushes)\nPlain messages are not submitted to DSH; send /new or select a session to resume.",
+  "响应：已暂停（会话输出仍会推送；发送 /new 或选择会话恢复）":
+    "Responding: paused (session output still pushes; send /new or select a session to resume)",
   "断开接入": "Disconnect",
   "等 {0} 种": "{0} kinds",
   "失败": "failed",

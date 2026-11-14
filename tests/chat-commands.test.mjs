@@ -1036,16 +1036,16 @@ test('工作区按钮写「名称 路径」，模型按钮写「provider/model �
 test('/disconnect 断开全部接入：重复执行只报状态，/status 明确说已断开', async () => {
   const f = fixture()
   const first = await f.run('/disconnect')
-  assert.match(first, /已断开接入：1 个会话已解除/)
+  assert.match(first, /已暂停响应：1 个会话仍在监听/)
   assert.match(first, /之后的普通消息不会提交给 DSH/)
   assert.equal(f.router.disconnected, true)
 
   const again = await f.run('/disconnect')
-  assert.match(again, /已断开接入；发送 \/new 或选择会话即可恢复/)
+  assert.match(again, /已暂停响应；发送 \/new 或选择会话即可恢复/)
 
-  // 断开后没有会话：/status 不能落到「当前没有会话」的歧义提示。
+  // 暂停响应且没有会话：/status 不能落到「当前没有会话」的歧义提示。
   f.router.lookup = () => undefined
-  assert.match(await f.run('/status'), /接入：已断开/)
+  assert.match(await f.run('/status'), /响应：已暂停/)
 
   // 帮助与「选择会话」列表都要有入口，命令本身也不接受参数。
   assert.match(await f.run('/help'), /\/disconnect（或 \/detach）/)

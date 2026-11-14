@@ -1034,6 +1034,11 @@ export class ImEngine {
     this.inputScopes.delete(channelId)
   }
 
+  /** 该聊天是否已用 `/disconnect` 暂停响应（管理 API 给侧栏图标用）。 */
+  isChatDisconnected(channelId: string, kind: ChatKind, chatId: string): boolean {
+    return this.router.isDisconnected(channelId as never, kind, chatId)
+  }
+
   /** 子 Agent 是否也推：与 `observe` 里的过滤同一个开关，等待类通知也照它。 */
   private watchSubagent(): boolean {
     const value = this.notifyIncludeSubagent

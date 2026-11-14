@@ -2,6 +2,7 @@ import { type CommandPermissions } from './command-permissions.js';
 import type { Context } from '@deepseek-ai/cordis';
 import { SeenStore } from './seen-store.js';
 import { SessionMapStore } from './session-store.js';
+import { type ChatKind } from './session-id.js';
 import { type NotifyControl, type NotifyEvents, type ResolvedNotifyTarget } from './session-notify.js';
 import type { ChannelAdapter, EngineConfig, ImMessage } from './types.js';
 /** 一次回复投递的收口状态，由 {@link Gateway.deliver} 就地填写。 */
@@ -165,6 +166,8 @@ export declare class ImEngine {
     private sessionRunning;
     private inject;
     private cancelInputs;
+    /** 该聊天是否已用 `/disconnect` 暂停响应（管理 API 给侧栏图标用）。 */
+    isChatDisconnected(channelId: string, kind: ChatKind, chatId: string): boolean;
     /** 子 Agent 是否也推：与 `observe` 里的过滤同一个开关，等待类通知也照它。 */
     private watchSubagent;
     /** 请求是否来自子 Agent 的会话。 */

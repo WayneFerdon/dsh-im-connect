@@ -56,6 +56,40 @@ const RENAMES = [
   { from: '"settings.title": "IM Assistant"', to: '"settings.title": "IM Assistant (Fork)"', required: false, what: '英文设置页标题' },
 ]
 
+
+/**
+ * 行为补丁：fork 需要的客户端改动（与身份改名分开维护）。
+ *
+ * 客户端是上游构建产物，没有源码可改；这里按锚点做代码替换。`required: true`
+ * 的锚点没命中就构建失败——上游改版时必须显式更新，不能悄悄产出没有功能的包。
+ */
+const CLIENT_PATCHES = [
+  {
+    what: '侧栏会话图标：记录每个会话的单独监听/响应状态',
+    required: true,
+    from: "    let channelSessionIds = new Set();\n    let channelSessionChannels = new Map();\n    let channelMembershipRevision = 0;\n    const channelMembershipListeners = new Set();\n    function updateChannelMembership(groups) {\n      const next = new Set();\n      const channels = new Map();\n      for (const group of groups) {\n        for (const session of group.sessions || []) {\n          next.add(session.sessionId);\n          channels.set(String(session.sessionId), group.id);\n        }\n      }\n      let changed = next.size !== channelSessionIds.size || [...next].some(id => !channelSessionIds.has(id));\n      if (!changed) {\n        for (const [id, channel] of channels) {\n          if (channelSessionChannels.get(id) !== channel) { changed = true; break; }\n        }\n      }\n      if (changed) {\n        channelSessionIds = next;\n        channelSessionChannels = channels;\n        channelMembershipRevision += 1;\n        for (const listener of channelMembershipListeners) listener();\n      }\n      try { requestHostSessionRefresh(changed); } catch { /* 下次频道轮询继续重试 */ }\n    }\n    /** IM 会话 ID 包含账号实例；接口映射兼容沿用普通 ID 的已接入会话。 */\n    function channelIdOfSession(sessionId) {\n      const value = String(sessionId || \"\");\n      const mapped = channelSessionChannels.get(value);\n      if (mapped) return mapped;\n      // 统一 UUID 不含渠道信息，映射未到达前只能返回空；旧语义 ID 仍可从字符串反解。\n      if (!value.startsWith(\"im:\")) return undefined;\n      const rest = value.slice(3);\n      const split = rest.indexOf(\":\");\n      const instance = split > 0 ? rest.slice(0, split) : rest;\n      const platform = instance.split(\"_\", 1)[0];\n      return platform || undefined;\n    }\n",
+    to: "    let channelSessionIds = new Set();\n    let channelSessionChannels = new Map();\n    let channelSessionStates = new Map();\n    let channelMembershipRevision = 0;\n    const channelMembershipListeners = new Set();\n    function updateChannelMembership(groups) {\n      const next = new Set();\n      const channels = new Map();\n      const states = new Map();\n      for (const group of groups) {\n        for (const session of group.sessions || []) {\n          const id = String(session.sessionId);\n          next.add(id);\n          channels.set(id, group.id);\n          states.set(id, { listening: session.listening === true, responding: session.responding === true });\n        }\n      }\n      let changed = next.size !== channelSessionIds.size || [...next].some(id => !channelSessionIds.has(id));\n      if (!changed) {\n        for (const [id, channel] of channels) {\n          if (channelSessionChannels.get(id) !== channel) { changed = true; break; }\n        }\n      }\n      if (!changed) {\n        for (const [id, state] of states) {\n          const prev = channelSessionStates.get(id);\n          if (!prev || prev.listening !== state.listening || prev.responding !== state.responding) { changed = true; break; }\n        }\n      }\n      if (changed) {\n        channelSessionIds = next;\n        channelSessionChannels = channels;\n        channelSessionStates = states;\n        channelMembershipRevision += 1;\n        for (const listener of channelMembershipListeners) listener();\n      }\n      try { requestHostSessionRefresh(changed); } catch { /* 下次频道轮询继续重试 */ }\n    }\n    /** IM 会话 ID 包含账号实例；接口映射兼容沿用普通 ID 的已接入会话。 */\n    function channelIdOfSession(sessionId) {\n      const value = String(sessionId || \"\");\n      const mapped = channelSessionChannels.get(value);\n      if (mapped) return mapped;\n      // 统一 UUID 不含渠道信息，映射未到达前只能返回空；旧语义 ID 仍可从字符串反解。\n      if (!value.startsWith(\"im:\")) return undefined;\n      const rest = value.slice(3);\n      const split = rest.indexOf(\":\");\n      const instance = split > 0 ? rest.slice(0, split) : rest;\n      const platform = instance.split(\"_\", 1)[0];\n      return platform || undefined;\n    }\n",
+  },
+  {
+    what: '侧栏会话图标：读取会话状态与三态映射',
+    required: true,
+    from: "    // 新旧两代 IM 前缀都要认，否则存量会话升级后会掉出渠道页签。",
+    to: "    /**\n     * 会话的「单独监听 / 单独响应」状态，供侧栏行图标使用。\n     * 旧服务端不带这两个字段时返回 undefined —— 行图标保持默认，不做任何标记。\n     */\n    function channelSessionState(sessionId) {\n      return channelSessionStates.get(String(sessionId || \"\"));\n    }\n    /**\n     * 侧栏行图标三态：both＝蓝色（单独监听且单独响应）、listen＝白边透明（只监听）、\n     * reply＝白色（只响应）、空串＝默认品牌图标（两者都没有，或旧服务端没带状态）。\n     */\n    function sessionIconVariant(state) {\n      if (!state) return \"\";\n      if (state.listening && state.responding) return \"both\";\n      if (state.listening) return \"listen\";\n      if (state.responding) return \"reply\";\n      return \"\";\n    }\n    // 新旧两代 IM 前缀都要认，否则存量会话升级后会掉出渠道页签。",
+  },
+  {
+    what: '侧栏会话图标：三态渲染',
+    required: true,
+    from: "        const channelId = channelIdOfSession(sessionId);\n        if (!channelId) return null;\n        return h(\"span\", { className: \"ima-session-channel-icon\", \"aria-hidden\": \"true\" }, h(Logo, { id: channelId, small: true }));",
+    to: "        const channelId = channelIdOfSession(sessionId);\n        if (!channelId) return null;\n        // 只给「单独监听 / 单独响应」的会话改图标：两者都没有时保持默认品牌图标不变。\n        const variant = sessionIconVariant(channelSessionState(sessionId));\n        return h(\"span\", { className: \"ima-session-channel-icon\", \"data-state\": variant || undefined, \"aria-hidden\": \"true\" }, h(Logo, { id: channelId, small: true }));",
+  },
+  {
+    what: '侧栏会话图标：单色样式',
+    required: true,
+    from: ".ima-session-channel-icon{display:inline-flex;align-items:center;justify-content:center;width:16px;height:16px;flex:none}",
+    to: ".ima-session-channel-icon{display:inline-flex;align-items:center;justify-content:center;width:16px;height:16px;flex:none}\n.ima-session-channel-icon[data-state] .ima-logo{background:transparent;box-shadow:none}\n.ima-session-channel-icon[data-state=\"listen\"] svg *{fill:none!important;stroke:#fff!important;stroke-width:1.15}\n.ima-session-channel-icon[data-state=\"reply\"] svg *{fill:#fff!important;stroke:none!important}\n.ima-session-channel-icon[data-state=\"both\"] svg *{fill:var(--ima-accent,#4b7cff)!important;stroke:none!important}",
+  },
+];
+
 /** 改写结果里的自检：这些新标识必须出现，这些旧标识必须消失。 */
 const MUST_APPEAR = [
   { token: 'id: "dsh-im-connect-fork"', what: '加载器 id' },
@@ -86,9 +120,16 @@ export function renameClientBundle(source, options = {}) {
     }
     text = text.split(rule.from).join(rule.to)
   }
+  for (const rule of CLIENT_PATCHES) {
+    if (!text.includes(rule.from)) {
+      if (rule.required) missing.push(`${rule.what}：锚点未命中`)
+      continue
+    }
+    text = text.split(rule.from).join(rule.to)
+  }
   if (missing.length) {
     throw new Error(`client.js 身份改写失败，上游可能改了这些锚点：\n- ${missing.join('\n- ')}\n`
-      + '请更新 scripts/fork-identity.mjs 的 RENAMES 后重试。')
+      + '请更新 scripts/fork-identity.mjs 的 RENAMES / CLIENT_PATCHES 后重试。')
   }
   for (const rule of MUST_APPEAR) {
     if (!text.includes(rule.token)) throw new Error(`client.js 改写后缺少${rule.what}：${rule.token}`)

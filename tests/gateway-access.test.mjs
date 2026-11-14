@@ -1521,9 +1521,9 @@ test('/disconnect 断开会话接入：普通消息不提交，命令仍可用�
     await waitFor(() => echoes() === 1)
 
     send('/disconnect')
-    await waitFor(() => f.sent.some(item => item.text.includes('已断开接入')))
+    await waitFor(() => f.sent.some(item => item.text.includes('已暂停响应')))
     assert.equal(f.engine.router.isDisconnected('telegram', 'dm', 'user-1'), true)
-    assert.equal(f.engine.router.lookup('telegram', 'dm', 'user-1'), undefined, '全部登记已解除')
+    assert.ok(f.engine.router.lookup('telegram', 'dm', 'user-1')?.sessionId, '登记保留：会话输出仍照常监听得')
 
     // 普通消息不提交、不回复，也不新建会话。
     send('这条不该提交')
@@ -1534,7 +1534,7 @@ test('/disconnect 断开会话接入：普通消息不提交，命令仍可用�
 
     // 命令仍可用：/status 明确说明已断开。
     send('/status')
-    await waitFor(() => f.sent.some(item => item.text.includes('接入：已断开')))
+    await waitFor(() => f.sent.some(item => item.text.includes('响应：已暂停')))
 
     // /new 恢复接入。
     send('/new')

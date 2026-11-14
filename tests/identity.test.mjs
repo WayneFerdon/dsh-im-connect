@@ -54,22 +54,15 @@ test('源码 client.js 保持上游原样，身份只在构建期改写', () => 
 
 test('身份改写遇到上游锚点变化会明确报错，而不是产出半改的包', () => {
   assert.throws(() => renameClientBundle('const x = 1'), /client\.js 身份改写失败/)
+  // 用真实上游产物跑一遍：所有锚点（含侧栏图标补丁）都必须命中，否则构建应当失败。
   const warnings = []
   const renamed = renameClientBundle(
-    'id: "@michengai/dsh-im-connect"; const API_BASE = "/api/michengai/dsh-im-connect"; '
-    + 'const IM_LOCALE_NS = "im-connect"; id: "im-assistant",; id: "im-connect-channels",; '
-    + 'id: "im-connect-session-channel",; item.id === "im-connect"; id: "im-connect",\n            order: 20,; '
-    + 'item.id === "channels"; id: "channels",\n              label: t("rail.channels"),; '
-    + 'matched.id !== "schedule" && matched.id !== "channels"; '
-    + 'const hasChannelTab = extraTabs.some((item) => item.id === "channels"); '
-    + 'const itemLabel = item.id === "channels"; '
-    + 'registry.getTabs().some((item) => item.id === "channels"); '
-    + '"dsh-im-connect:x"; "dsh-im-connect.y"; [dsh-im-connect]; '
-    + 'https://github.com/MichengAI/dsh-im-connect/issues; https://github.com/MichengAI/dsh-im-connect',
+    readFileSync(new URL('../client.js', import.meta.url), 'utf8').replaceAll('\r\n', '\n'),
     { onWarning: (message) => warnings.push(message) },
   )
   assert.ok(renamed.includes('id: "dsh-im-connect-fork"'))
   assert.ok(renamed.includes('https://github.com/WayneFerdon/dsh-im-connect/issues'))
   assert.ok(!renamed.includes('https://github.com/MichengAI/dsh-im-connect'))
-  assert.equal(warnings.length, 4, '四条可选文案（设置页标签/标题）未命中只应告警')
+  assert.ok(renamed.includes('function sessionIconVariant'), '侧栏图标三态补丁必须应用')
+  assert.deepEqual(warnings, [], '真实产物里所有可选锚点也应命中')
 })

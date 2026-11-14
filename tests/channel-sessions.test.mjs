@@ -22,9 +22,11 @@ test('渠道分组保留归档映射供频道树识别，并保持渠道顺序�
   const groups = ChannelManager.prototype.channelSessions.call(manager)
   assert.equal(lists, 1)
   assert.equal(platforms, 5)
+  // 侧栏图标用的两个状态：测试桩没有 engine、也不开全局监听 → 全部算监听+响应。
+  const withState = (record) => ({ ...record, listening: true, responding: true })
   assert.deepEqual(groups, [
-    { id: 'weixin', label: CHANNEL_META.weixin.label, sessions: [records[1], records[2], records[3]] },
-    { id: 'telegram', label: CHANNEL_META.telegram.label, sessions: [records[0], records[4]] },
+    { id: 'weixin', label: CHANNEL_META.weixin.label, sessions: [records[1], records[2], records[3]].map(withState) },
+    { id: 'telegram', label: CHANNEL_META.telegram.label, sessions: [records[0], records[4]].map(withState) },
   ])
   assert.equal(records.length, 5)
 })

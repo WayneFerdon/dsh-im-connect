@@ -115,11 +115,13 @@ export declare class SessionRouter {
     /** 本聊天是否已被显式断开接入：断开期间普通消息一律不提交给 DSH。 */
     isDisconnected(channelId: ChannelInstanceId, kind: ChatKind, chatId: string): boolean;
     /**
-     * 断开接入：解除本聊天的全部会话登记并置位。
+     * 断开响应：保留登记（输出照常送到本聊天），只停止响应普通消息。
      *
-     * 与 `/unbind all` 的差别是「当前会话也解除」且**抑制自动新建**——否则下一条
-     * 普通消息会把会话又建回来。`/new`、`/session`、`/workspace` 或菜单选择会话
-     * 走到 bind/create 时会清掉这个状态。
+     * 与 `/unbind all` 的差别是**不解除登记、且抑制自动新建**——否则下一条普通消息
+     * 会把会话又建回来。`/new`、`/session`、`/workspace` 或菜单选择会话走 bind/create
+     * 时会清掉这个状态。
+     *
+     * @returns 仍在监听的会话登记数。
      */
     disconnectChat(channelId: ChannelInstanceId, kind: ChatKind, chatId: string): number;
     /** 静音/取消静音：保留登记但不（或恢复）向聊天投递该会话的输出事件。 */
