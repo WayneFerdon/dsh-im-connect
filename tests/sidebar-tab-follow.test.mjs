@@ -51,3 +51,24 @@ test('侧栏跟随订阅当前会话 id，而不是整份会话快照', () => {
   const effect = source.slice(source.indexOf('function SessionSwitcher'), source.indexOf('function sidebarOccupantName'))
   assert.match(effect, /rawUseSessions\(\(state\) => currentSessionId\(state\)\)/)
 })
+
+// 构建产物里 fork 的频道页签 id 是 channels-fork（上游源码是 channels）。
+// 判定必须同时认两种，否则点频道会话会把侧栏从「任务」切到「频道」。
+const built = readFileSync(new URL('../lib/client.js', import.meta.url), 'utf8')
+const builtCreate = new Function(
+  built.slice(built.indexOf('    let channelSessionIds'), built.indexOf('    const api ='))
+  + '; return { updateChannelMembership, followSidebarTab };',
+)
+
+test('构建产物：频道会话（channels-fork 页签）不触发页签切换', () => {
+  const f = builtCreate()
+  const forkChannelTab = [{ id: 'channels-fork', matchSession: (id) => id.startsWith('dsh-im-session-') }]
+  const notes = [{ id: 'notes', matchSession: (id) => id === 'session-noted' }]
+
+  // 已经在「任务」页签时点频道会话：保持原页签，不跳到「频道」。
+  assert.equal(f.followSidebarTab({ ready: true, previousId: 'session-plain' }, 'dsh-im-session-a1', forkChannelTab).tab, null)
+  assert.equal(f.followSidebarTab({ ready: true, previousId: 'dsh-im-session-a1' }, 'im:weixin:1', forkChannelTab).tab, null)
+  // 普通会话仍然切回「任务」，自定义页签仍按 id 切过去。
+  assert.equal(f.followSidebarTab({ ready: true, previousId: 'dsh-im-session-a1' }, 'session-plain', forkChannelTab).tab, 'tasks')
+  assert.equal(f.followSidebarTab({ ready: true, previousId: 'session-plain' }, 'session-noted', notes).tab, 'notes')
+})

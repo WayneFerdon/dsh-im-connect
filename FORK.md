@@ -21,11 +21,11 @@ fork 只做一件事：**让 QQ 渠道像 `dsh-plugin-tlnotify` 那样同时具�
 | 插件 `name` 导出 | `dsh-im-connect` | `dsh-im-connect-fork` |
 | cordis 补丁 id | `im-connect` | `im-connect-fork` |
 | 状态目录 | `$DSH_HOME/dsh-im-connect` | `$DSH_HOME/dsh-im-connect-fork` |
-| HTTP 前缀 | `/api/dsh-im-connect` | `/api/dsh-im-connect-fork` |
+| HTTP 前缀 | `/api/michengai/dsh-im-connect` | `/api/michengai/dsh-im-connect-fork` |
 | 客户端加载器 id | `@michengai/dsh-im-connect` | `dsh-im-connect-fork` |
 | 语言命名空间 | `im-connect` | `im-connect-fork` |
 | 设置页插槽 id | `im-assistant` | `im-assistant-fork` |
-| 侧栏频道 / 页签 id | `im-connect-channels` / `channels` | 同加 `-fork` |
+| 侧栏频道 / 页签 id | `im-connect-channels` / `channels` | `im-connect-channels-fork` / `channels-fork` |
 | 设置页标题 | IM助理 | IM助理·Fork |
 | 设置页仓库 / issues 链接 | `MichengAI/dsh-im-connect` | `WayneFerdon/dsh-im-connect` |
 
@@ -36,6 +36,11 @@ fork 只做一件事：**让 QQ 渠道像 `dsh-plugin-tlnotify` 那样同时具�
 
 两处刻意保留上游原样：`client.js` 源文件本身不改（方便下次覆盖），`x-dsh-im-connect-client`
 请求头也不改（只在本插件自己的客户端与服务端之间约定，不跨插件）。
+
+**频道页签有两种 id**：宿主原生的 `channels` 与 fork 插入的 `channels-fork`。凡「这是不是频道页签」
+的判定都必须同时认两种——只认一种会把 fork 的页签当成普通自定义页签，点会话行时把侧栏从「任务」
+切到「频道」（v1.11.1 修复），也会让页签栏重复渲染一个硬编码的「频道」按钮。`fork-identity.mjs`
+里对应四条规则：不自动切页签、页签栏查重、页签图标、插入幂等。
 
 > ⚠️ 并存不等于可以共用同一个 QQ 机器人：同一个 AppID 只能维持一条网关连接。
 > 两个插件要各用各的机器人凭据，或在其中一个里关掉接收。

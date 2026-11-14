@@ -186,7 +186,8 @@ test('官方树缺失或崩溃时只显示不可用提示', () => {
 })
 
 test('注册表已有频道页签时不再渲染硬编码的重复页签', () => {
-  assert.match(client, /const hasChannelTab = extraTabs\.some\(\(item\) => item\.id === "channels-fork"\)/)
+  // 两种页签 id 都要认：宿主原生的 "channels" 与 fork 插入的 "channels-fork"。
+  assert.match(client, /const hasChannelTab = extraTabs\.some\(\(item\) => item\.id === "channels" \|\| item\.id === "channels-fork"\)/)
   assert.match(client, /!hasChannelTab && h\("button", \{[^\n]+onClick: \(\) => setTab\("channels"\)[^\n]+t\("rail\.channels"\)\)/)
   assert.doesNotMatch(client, /!hasChannelTab &&\s{2,}h\("button"/)
 })

@@ -37,7 +37,13 @@ const RENAMES = [
   { from: 'id: "im-connect-session-channel",', to: 'id: "im-connect-session-channel-fork",', required: true, what: '会话行品牌标插槽 id' },
   { from: 'item.id === "im-connect"', to: 'item.id === "im-connect-fork"', required: true, what: '会话打开器查重' },
   { from: 'id: "im-connect",\n            order: 20,', to: 'id: "im-connect-fork",\n            order: 20,', required: true, what: '会话打开器 id' },
-  { from: 'item.id === "channels"', to: 'item.id === "channels-fork"', required: true, what: '原生页签查重' },
+  // 频道页签有两种 id：宿主原生的 "channels" 与 fork 自己插入的 "channels-fork"。
+  // 判定处必须同时认两种——只认一种会让 fork 的页签被当成「普通自定义页签」，
+  // 点会话行时把侧栏从「任务」切到「频道」（v1.11.1 修复）。
+  { from: 'matched.id !== "schedule" && matched.id !== "channels"', to: 'matched.id !== "schedule" && matched.id !== "channels" && matched.id !== "channels-fork"', required: true, what: '频道会话不自动切页签' },
+  { from: 'const hasChannelTab = extraTabs.some((item) => item.id === "channels");', to: 'const hasChannelTab = extraTabs.some((item) => item.id === "channels" || item.id === "channels-fork");', required: true, what: '页签栏频道项查重' },
+  { from: 'const itemLabel = item.id === "channels"', to: 'const itemLabel = item.id === "channels" || item.id === "channels-fork"', required: true, what: '频道页签图标' },
+  { from: 'registry.getTabs().some((item) => item.id === "channels")', to: 'registry.getTabs().some((item) => item.id === "channels-fork")', required: true, what: '插入页签幂等查重' },
   { from: 'id: "channels",\n              label: t("rail.channels"),', to: 'id: "channels-fork",\n              label: t("rail.channels"),', required: true, what: '原生页签 id' },
   { from: 'https://github.com/MichengAI/dsh-im-connect/issues', to: 'https://github.com/WayneFerdon/dsh-im-connect/issues', required: false, what: '设置页 issues 链接' },
   { from: 'https://github.com/MichengAI/dsh-im-connect', to: 'https://github.com/WayneFerdon/dsh-im-connect', required: false, what: '设置页仓库链接' },
