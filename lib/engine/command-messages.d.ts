@@ -502,7 +502,14 @@ export declare const commandEnglish: {
     readonly "\u64CD\u4F5C\u5931\u8D25\uFF1A{0}": "Action failed: {0}";
     readonly 账号不存在: "This account does not exist";
     readonly "\u4FDD\u5B58\u5931\u8D25\uFF0C\u8BF7\u67E5\u770B\u672C\u673A\u65E5\u5FD7\u3002": "Saving failed. Check the local logs.";
-    readonly "/notify \u2014 \u67E5\u770B\u6216\u8BBE\u7F6E\u7F51\u9875\u4F1A\u8BDD\u7684\u63A8\u9001\u76EE\u6807\uFF08\u5B50\u547D\u4EE4\uFF1Ahere / on / off / reset / subagent\uFF09": "/notify — view or set the push target for web sessions (subcommands: here / on / off / reset / subagent)";
+    readonly "/notify \u2014 \u76D1\u542C\u5168\u5C40/\u6307\u5B9A\u4F1A\u8BDD\uFF1A\u9ED8\u8BA4\u76D1\u542C\u5168\u5C40\uFF0C\u6240\u6709\u975E IM \u4F1A\u8BDD\u7684\u5B8C\u6210\u3001\u5931\u8D25\u4E0E\u7B49\u5F85\u90FD\u63A8\u5230\u8FD9\u91CC\uFF1B\u5B50\u547D\u4EE4\uFF1Ahere / on / off / reset / subagent": "/notify — global vs. per-session listening: by default every non-IM session's completion, failure and pending prompts are pushed here; subcommands: here / on / off / reset / subagent";
+    readonly "/disconnect\uFF08\u6216 /detach\uFF09\u2014 \u65AD\u5F00\u672C\u804A\u5929\u4E0E\u5168\u90E8\u4F1A\u8BDD/\u5DE5\u4F5C\u533A\u7684\u63A5\u5165\uFF1B\u4E4B\u540E\u666E\u901A\u6D88\u606F\u4E0D\u518D\u63D0\u4EA4\u7ED9 DSH\uFF0C\u91CD\u65B0\u5F00\u4F1A\u8BDD\u6216\u9009\u62E9\u4F1A\u8BDD\u540E\u6062\u590D": "/disconnect (or /detach) — disconnect this chat from all sessions/workspaces; plain messages are no longer submitted to DSH until a session is started or selected again";
+    readonly "\u672C\u804A\u5929\u5DF2\u65AD\u5F00\u63A5\u5165\uFF1B\u53D1\u9001 /new \u6216\u9009\u62E9\u4F1A\u8BDD\u5373\u53EF\u6062\u590D\u3002": "This chat is already disconnected. Send /new or select a session to reconnect.";
+    readonly "\u4E4B\u540E\u7684\u666E\u901A\u6D88\u606F\u4E0D\u4F1A\u63D0\u4EA4\u7ED9 DSH\uFF1B\u53D1\u9001 /new \u6216\u9009\u62E9\u4F1A\u8BDD\u5373\u53EF\u6062\u590D\u3002": "Plain messages will no longer be submitted to DSH; send /new or select a session to reconnect.";
+    readonly "\u5DF2\u65AD\u5F00\u63A5\u5165\uFF1A{0} \u4E2A\u4F1A\u8BDD\u5DF2\u89E3\u9664\uFF0C\u672C\u804A\u5929\u4E0D\u518D\u63A5\u6536\u4EFB\u4F55\u4F1A\u8BDD\u7684\u8F93\u51FA\u3002\n{1}": "Disconnected: {0} session(s) unbound; this chat no longer receives output from any session.\n{1}";
+    readonly "\u5DF2\u65AD\u5F00\u63A5\u5165\uFF1A\u672C\u804A\u5929\u4E4B\u524D\u6CA1\u6709\u63A5\u5165\u7684\u4F1A\u8BDD\u3002\n{0}": "Disconnected: this chat had no bound sessions.\n{0}";
+    readonly "\u63A5\u5165\uFF1A\u5DF2\u65AD\u5F00\n\u666E\u901A\u6D88\u606F\u4E0D\u4F1A\u63D0\u4EA4\u7ED9 DSH\uFF1B\u53D1\u9001 /new \u6216\u9009\u62E9\u4F1A\u8BDD\u5373\u53EF\u6062\u590D\u3002": "Binding: disconnected\nPlain messages are not submitted to DSH; send /new or select a session to reconnect.";
+    readonly 断开接入: "Disconnect";
     readonly "\u7B49 {0} \u79CD": "{0} kinds";
     readonly 失败: "failed";
     readonly "\u5931\u8D25\u7684\u5DE5\u5177\uFF1A": "Failed tools:";

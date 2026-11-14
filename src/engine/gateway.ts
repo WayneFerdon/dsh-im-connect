@@ -22,6 +22,7 @@ import { SeenStore } from './seen-store.js'
 import { SessionMapStore } from './session-store.js'
 import { readSessionHistory } from './session-history.js'
 import { TopicTitleStore, clampTopicName, type TopicMode } from './topic-title.js'
+import { ChatDisconnectStore } from './chat-disconnect.js'
 import { type ChatKind } from './session-id.js'
 import { decideAccess } from './access.js'
 import { splitText } from './split.js'
@@ -303,6 +304,7 @@ export class ImEngine {
     private readonly sendRetryDelaysMs: readonly number[] = SEND_RETRY_DELAYS_MS,
     topicTitleFile?: string,
     notify?: NotifyWiring,
+    disconnectFile?: string,
   ) {
     this.topicTitles = new TopicTitleStore(topicTitleFile)
     this.notifyControl = notify?.control
@@ -340,6 +342,7 @@ export class ImEngine {
         this.streams.reset(`${binding.channelId}:${binding.chatId}`, binding.sessionId)
         this.thinking.cancelSession(binding.sessionId)
       },
+      disconnect: new ChatDisconnectStore(disconnectFile),
     })
     this.fileDelivery = new FileDelivery(ctx as unknown as { get(name: string): unknown }, log)
     this.chatCommands = new ChatCommands(ctx as unknown as { get(name: string): unknown }, this.router, id => this.questions.has(id) || this.broker.has(id), (id, msg) => { if (msg.userId) this.sessionActors.set(id, msg.userId) }, (channel, msg, text, choices, session, allowNumber = true) => this.choices.show(channel, msg, text, choices, session, undefined,
@@ -693,6 +696,12 @@ export class ImEngine {
       if (!msg.media?.length && await this.answerApproval(channelId, msg, this.approvalVerdict(text), tokenSession)) return
       if (binding && this.broker.has(binding.sessionId) && !msg.media?.length) {
         await this.deliver(channel, msg.chatId, notice(this.ctx, '还有未完成的审批，请回复批准或拒绝，或点按钮。'))
+        return
+      }
+      // 断开接入（/disconnect）：普通消息一律不提交给 DSH，也不回复——用户已明确表态先别理。
+      // 命令仍然放行，/new 或选择会话会在 bind/create 时清掉这个状态。
+      if (this.router.isDisconnected(channelId, kind, msg.chatId)) {
+        this.log(`[${channelId}] 聊天 ${msg.chatId} 已断开接入，忽略入站消息（/new 或选择会话后恢复）`)
         return
       }
       if (msg.media && msg.media.length > 0) {

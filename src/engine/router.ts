@@ -9,6 +9,7 @@ import { sameWorkspacePath } from './workspace-path.js'
 import { replyText } from './command-locale.js'
 import { readSessionTitle } from './session-title.js'
 import { readSessionHistory } from './session-history.js'
+import type { ChatDisconnectStore } from './chat-disconnect.js'
 
 const DEFAULT_DISPOSE_TIMEOUT_MS = 10_000
 
@@ -64,6 +65,7 @@ export class SessionRouter {
   private readonly channelOperations = new KeyedSerialQueue()
   private readonly disposeTimeoutMs: number
   private readonly onDeliveryStopped?: (binding: ChatBinding) => void
+  private readonly disconnects?: ChatDisconnectStore
 
   constructor(
     private readonly ctx: AgentHost,
@@ -71,10 +73,11 @@ export class SessionRouter {
     private readonly config: EngineConfig,
     private readonly log: (line: string) => void,
     private readonly resolveConfig: (channelId: string) => EngineConfig = () => config,
-    options: { disposeTimeoutMs?: number; onDeliveryStopped?: (binding: ChatBinding) => void } = {},
+    options: { disposeTimeoutMs?: number; onDeliveryStopped?: (binding: ChatBinding) => void; disconnect?: ChatDisconnectStore } = {},
   ) {
     this.disposeTimeoutMs = Math.max(1, options.disposeTimeoutMs ?? DEFAULT_DISPOSE_TIMEOUT_MS)
     this.onDeliveryStopped = options.onDeliveryStopped
+    this.disconnects = options.disconnect
   }
 
   get(channelId: ChannelInstanceId, kind: ChatKind, chatId: string): ChatBinding | undefined {
@@ -175,6 +178,30 @@ export class SessionRouter {
     return removed
   }
 
+  /** 本聊天是否已被显式断开接入：断开期间普通消息一律不提交给 DSH。 */
+  isDisconnected(channelId: ChannelInstanceId, kind: ChatKind, chatId: string): boolean {
+    return this.disconnects?.has(sessionKeyOf(channelId, kind, chatId)) === true
+  }
+
+  /**
+   * 断开接入：解除本聊天的全部会话登记并置位。
+   *
+   * 与 `/unbind all` 的差别是「当前会话也解除」且**抑制自动新建**——否则下一条
+   * 普通消息会把会话又建回来。`/new`、`/session`、`/workspace` 或菜单选择会话
+   * 走到 bind/create 时会清掉这个状态。
+   */
+  disconnectChat(channelId: ChannelInstanceId, kind: ChatKind, chatId: string): number {
+    const key = sessionKeyOf(channelId, kind, chatId)
+    // 解绑会把记录移入历史，工作区要在这里先记下来，否则 /new 只能回到插件默认目录。
+    const cwd = this.store.get(key)?.cwd
+    let removed = 0
+    for (const item of this.chatRecords(channelId, kind, chatId)) {
+      if (this.unbindSession(channelId, kind, chatId, item.sessionId)) removed += 1
+    }
+    this.disconnects?.set(key, true, cwd)
+    return removed
+  }
+
   /** 静音/取消静音：保留登记但不（或恢复）向聊天投递该会话的输出事件。 */
   setMuted(sessionId: string, muted: boolean): boolean {
     const rec = this.store.findSession(sessionId)
@@ -251,7 +278,7 @@ export class SessionRouter {
     const key = sessionKeyOf(channelId, kind, chatId)
     const old = this.live.get(key)
     const record = this.store.get(key)
-    const cwd = options?.cwd || (record ? await this.sessionWorkspace(record) : undefined)
+    const cwd = options?.cwd || (record ? await this.sessionWorkspace(record) : undefined) || this.disconnects?.cwdFor(key)
     options?.signal?.throwIfAborted()
     // 新会话准备成功后才替换当前映射，失败时旧句柄仍可继续使用。
     const next = await this.create(channelId, kind, chatId, title, cwd, options?.signal)
@@ -298,6 +325,8 @@ export class SessionRouter {
       const old = this.live.get(key)
       const previous = this.store.list().find(item => item.sessionId === sessionId)
       this.store.upsert(key, { ...previous, channel: channelId, kind, chatId, sessionId, title: previous?.titleSource === 'user' ? previous.title : title, ...(cwd ? { cwd } : {}), adopted: true, detached: false, muted: false, updatedAt: new Date().toISOString() })
+      // 重新选中会话即视为恢复接入。
+      this.disconnects?.set(key, false)
       if (old && old.sessionId !== sessionId) this.historical.set(old.sessionId, old)
       const binding = this.historical.get(sessionId) ?? { key, channelId, kind, chatId, sessionId, handle: { agent, dispose: async () => {} } }
       Object.assign(binding, { key, channelId, kind, chatId })
@@ -542,6 +571,8 @@ export class SessionRouter {
     }
     const binding: ChatBinding = { key, channelId, kind, chatId, sessionId, handle }
     this.live.set(key, binding)
+    // 新会话（/new、/workspace、空闲轮换、失效轮换）一律视为恢复接入。
+    this.disconnects?.set(key, false)
     this.log(`[router] 新建 IM 会话 ${sessionId}`)
     return binding
   }

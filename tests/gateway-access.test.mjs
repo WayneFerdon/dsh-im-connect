@@ -1331,7 +1331,10 @@ test('workspace → 普通消息回传 → new → 再回传使用同一创建�
     send('你好')
     await waitFor(() => f.sent.filter(item => item.text.startsWith('新会话回传')).length === 1)
     send('/new')
-    await waitFor(() => f.sent.some(item => item.text.includes('已开启新会话')))
+    await waitFor(() => f.sent.some(item => item.text.includes('已开启新会话'))).catch((error) => {
+      console.log('DEBUG new sent:', JSON.stringify(f.sent.map(i => i.text)))
+      throw error
+    })
     send('继续')
     await waitFor(() => f.sent.filter(item => item.text.startsWith('新会话回传')).length === 2)
     assert.equal(created.length, 2)
@@ -1489,4 +1492,84 @@ test('多选问答按钮切换选项后显式提交，返回同一 Host 答案�
   assert.equal(f.engine.questions.has(f.dmSessionId), true)
   await click(cards.at(-1).at(-1).token)
   assert.deepEqual(await work, { answers: [{ id: 'q', selected: ['A', 'B'] }] })
+})
+
+test('/disconnect 断开会话接入：普通消息不提交，命令仍可用，/new 恢复', async (t) => {
+  // 新建会话要走工作区挂载链路，照 workspace 用例把宿主服务补齐。
+  const services = {
+    workspaceController: { async *follow() { yield { value: { items: [{ workspaceId: 'chosen', path: 'D:/chosen', sessionIds: [] }], archivedSessionIds: [] } } } },
+    workspaceRegistry: { list: () => [{ path: 'D:/chosen', async attachSession() {} }] },
+    sessionController: { async list() { return { items: [] } } },
+  }
+  const f = makeEngine(t, undefined, undefined, services)
+  const created = []
+  f.ctx.permissionPresets = { set() {} }
+  f.ctx.agents.create = async opts => {
+    created.push(opts)
+    return { agent: { session: { append() {} }, followup() {
+      void f.handlers['session/event']({ id: opts.sessionId }, { type: 'assistant/message', data: { message: { content: [{ type: 'text', text: '回传 ' + opts.sessionId }] } } })
+    } }, async dispose() {} }
+  }
+  f.engine.addAllowed('telegram', 'user-1')
+  let seq = 0
+  const send = text => f.inbound({ chatId: 'user-1', userId: 'user-1', kind: 'dm', text, messageId: 'disconnect-' + seq++ })
+  const echoes = () => f.sent.filter(item => item.text.startsWith('回传')).length
+  try {
+    send('/workspace chosen')
+    await waitFor(() => f.sent.some(item => item.text.includes('开启新会话')))
+    send('你好')
+    await waitFor(() => echoes() === 1)
+
+    send('/disconnect')
+    await waitFor(() => f.sent.some(item => item.text.includes('已断开接入')))
+    assert.equal(f.engine.router.isDisconnected('telegram', 'dm', 'user-1'), true)
+    assert.equal(f.engine.router.lookup('telegram', 'dm', 'user-1'), undefined, '全部登记已解除')
+
+    // 普通消息不提交、不回复，也不新建会话。
+    send('这条不该提交')
+    await sleep(1200)
+    assert.equal(created.length, 1, '断开后普通消息不能新建会话')
+    assert.equal(echoes(), 1)
+    assert.equal(f.sent.some(item => item.text.includes('这条不该提交')), false, '断开后也不回显任何提示')
+
+    // 命令仍可用：/status 明确说明已断开。
+    send('/status')
+    await waitFor(() => f.sent.some(item => item.text.includes('接入：已断开')))
+
+    // /new 恢复接入。
+    send('/new')
+    await waitFor(() => f.sent.some(item => item.text.includes('已开启新会话')))
+    assert.equal(f.engine.router.isDisconnected('telegram', 'dm', 'user-1'), false)
+    send('恢复')
+    await waitFor(() => echoes() === 2)
+    assert.equal(created.length, 2)
+  } finally {
+    f.engine.dispose()
+  }
+})
+
+test('断开接入不影响全局监听：非 IM 会话的通知照常推送', async (t) => {
+  const pushed = []
+  const notifyChannel = {
+    id: 'qq_1', label: 'QQ', maxMessageLength: 2000,
+    start() {}, stop() {}, status: () => '已连接', setMessageHandler() {},
+    async send(chatId, text) { pushed.push({ chatId, text }) },
+    async sendNotification(chatId, text) { pushed.push({ chatId, text }); return 'active' },
+  }
+  const { engine, store } = makeEngine(t, undefined, undefined, {}, {
+    notifyChannel,
+    notify: { resolveTarget: () => ({ target: { channelId: 'qq_1', chatId: 'owner-1', kind: 'dm' }, channel: notifyChannel }), settleMs: 0 },
+  })
+  store.upsert('telegram:dm:user-1', { sessionId: 'session-bound-x', channel: 'telegram', kind: 'dm', chatId: 'user-1', title: '本聊天', updatedAt: new Date().toISOString() })
+  try {
+    engine.router.disconnectChat('telegram', 'dm', 'user-1')
+    assert.equal(engine.router.isDisconnected('telegram', 'dm', 'user-1'), true)
+
+    // 网页里的另一个会话照常走全局通知。
+    engine.onSessionEvent({ id: 'session-web-y', title: '网页任务' }, { type: 'turn/start', data: { turn: 1 } })
+    engine.onSessionEvent({ id: 'session-web-y', title: '网页任务' }, { type: 'turn/end', data: { turn: 1, reason: { kind: 'completed' } } })
+    await waitFor(() => pushed.some(item => String(item.text).includes('[完成]')))
+  } finally {
+    engine.dispose()
+  }
 })

@@ -56,7 +56,8 @@ export const chatControlHelp = () => [
   replyText('/steer 补充要求 — 提交补充指令'),
   replyText('/queue — 查看队列和操作方法'),
   replyText('/delivery — 查看交付记录和补发方法'),
-  replyText('/notify — 查看或设置网页会话的推送目标（子命令：here / on / off / reset / subagent）'),
+  replyText('/notify — 监听全局/指定会话：默认监听全局，所有非 IM 会话的完成、失败与等待都推到这里；子命令：here / on / off / reset / subagent'),
+  replyText('/disconnect（或 /detach）— 断开本聊天与全部会话/工作区的接入；之后普通消息不再提交给 DSH，重新开会话或选择会话后恢复'),
   replyText('/detail [on|off] [短id] — 网页会话通知的详细模式（带提问、最近几轮与工具明细）'),
   replyText('/unbind [序号|ID|all] — 解除本聊天对旧会话的登记，不再推送其输出'),
   replyText('/mute 序号或ID — 静音指定会话的推送；/unmute 恢复'),
@@ -234,10 +235,16 @@ export class ChatCommands {
     const input = match[2]!.trim()
     const kind = msg.kind === 'group' ? 'group' : 'dm'
     const scope = JSON.stringify([channel.id, kind, msg.chatId, msg.userId ?? ''])
-    if (msg.media?.length && ['preset', 'presets', 'presetlist', 'help', 'new', 'clear', 'sessions', 'sessionlist', 'session', 'unbind', 'mute', 'unmute', 'workspaces', 'workspacelist', 'workspace', 'models', 'status', 'current', 'stop', 'steer', 'rename', 'fork', 'model', 'reasoning', 'reasonings', 'reasoninglist', 'history', 'queue', 'export'].includes(command)) throw new Error(replyText('该控制命令不接受附件，请单独发送。'))
+    if (msg.media?.length && ['preset', 'presets', 'presetlist', 'help', 'new', 'clear', 'sessions', 'sessionlist', 'session', 'unbind', 'mute', 'unmute', 'disconnect', 'detach', 'workspaces', 'workspacelist', 'workspace', 'models', 'status', 'current', 'stop', 'steer', 'rename', 'fork', 'model', 'reasoning', 'reasonings', 'reasoninglist', 'history', 'queue', 'export'].includes(command)) throw new Error(replyText('该控制命令不接受附件，请单独发送。'))
     const current = this.router.lookup(channel.id, kind, msg.chatId)
+    const disconnected = this.router.isDisconnected(channel.id, kind, msg.chatId)
+    // 断开接入且没有会话时 /status 仍应可用：它是用户确认「现在到底连没连」的入口，
+    // 不能落到「当前没有会话」这种看不出状态的提示。
+    if (!current && disconnected && (command === 'status' || command === 'current')) {
+      return replyText('接入：已断开\n普通消息不会提交给 DSH；发送 /new 或选择会话即可恢复。')
+    }
     const requireCurrent = () => { if (!current) throw new Error(replyText('当前没有会话，请先发送消息或 /new。')); return current.sessionId }
-    if (input && ['presets', 'presetlist', 'help', 'new', 'clear', 'workspaces', 'workspacelist', 'models', 'status', 'current', 'stop', 'fork', 'history', 'reasonings', 'reasoninglist', 'export'].includes(command)) throw new Error(replyText('/{0} 暂不支持参数。正确用法：/{1}', command, command))
+    if (input && ['presets', 'presetlist', 'help', 'new', 'clear', 'disconnect', 'detach', 'workspaces', 'workspacelist', 'models', 'status', 'current', 'stop', 'fork', 'history', 'reasonings', 'reasoninglist', 'export'].includes(command)) throw new Error(replyText('/{0} 暂不支持参数。正确用法：/{1}', command, command))
     if (command === 'menu' || command === 'm') {
       const parts = input.split(/\s+/)
       const rootPage = /^\d+$/.test(parts[0] ?? '')
@@ -252,6 +259,8 @@ export class ChatCommands {
         // 会话按钮是「短hash 名称」：hash 用来认会话，名称用来认在聊什么；一行一个才放得下。
         choices = rows.filter(row => !row.origin && !row.running && row.sessionId !== current?.sessionId && !workspaces.archivedSessionIds.includes(row.sessionId)
           && !this.router.isBoundElsewhere?.(row.sessionId, channel.id, kind, msg.chatId)).map(row => ({ label: oneLine(row.projections?.values?.title || row.sessionId), value: `/session ${row.sessionId}`, buttonText: sessionChoiceButtonText(row.sessionId, row.projections?.values?.title), columns: 1 }))
+        // 取消接入所有会话/工作区：放在会话列表末尾，和「选哪个会话」是同一个决策。
+        if (current && !this.router.isDisconnected(channel.id, kind, msg.chatId)) choices.push({ label: replyText('断开接入'), value: '/disconnect', columns: 1 })
       } else if (section === 'workspaces') {
         // 按钮是「名称 路径」：不写 /workspace 前缀，路径装不下就省略中间。
         choices = (await this.workspaces(signal)).items.map(item => ({ label: oneLine(item.title ? `${item.title} · ${item.path}` : item.path), value: `/workspace ${item.path}`, buttonText: workspaceChoiceButtonText(item.title, item.path, menuIdMax(channel)), columns: 1 }))
@@ -400,6 +409,16 @@ export class ChatCommands {
       await this.idle(current?.sessionId, signal, command)
       await this.router.bind(channel.id, kind, msg.chatId, id, row.projections?.values?.title || id, await this.agent(id), row.cwd || workspace.items.find((item) => item.sessionIds?.includes(id))?.path)
       return replyText('已切换会话：{0}\n工作区：{1}\n接下来的消息会发送到此会话。', oneLine(row.projections?.values?.title || id), row.cwd || workspace.items.find((item) => item.sessionIds?.includes(id))?.path || replyText('暂时无法读取')) + related(replyText('最近记录：/history'), replyText('重新开始：/new'))
+    }
+    if (command === 'disconnect' || command === 'detach') {
+      if (this.router.isDisconnected(channel.id, kind, msg.chatId)) {
+        return replyText('本聊天已断开接入；发送 /new 或选择会话即可恢复。')
+      }
+      const removed = this.router.disconnectChat(channel.id, kind, msg.chatId)
+      const tail = replyText('之后的普通消息不会提交给 DSH；发送 /new 或选择会话即可恢复。')
+      return removed
+        ? replyText('已断开接入：{0} 个会话已解除，本聊天不再接收任何会话的输出。\n{1}', removed, tail)
+        : replyText('已断开接入：本聊天之前没有接入的会话。\n{0}', tail)
     }
     if (command === 'unbind' || command === 'mute' || command === 'unmute') {
       if (command !== 'unbind' && !input) throw new Error(replyText('用法：/{0} 序号或ID。先发送 /unbind 查看本聊天登记的会话。', command))

@@ -2,6 +2,7 @@ import type { Context } from '@deepseek-ai/cordis';
 import type { ChannelInstanceId, ChatKind, SessionRecord } from './session-id.js';
 import { SessionMapStore } from './session-store.js';
 import type { EngineConfig, SendMode } from './types.js';
+import type { ChatDisconnectStore } from './chat-disconnect.js';
 export interface ChatBinding {
     key: string;
     channelId: ChannelInstanceId;
@@ -82,9 +83,11 @@ export declare class SessionRouter {
     private readonly channelOperations;
     private readonly disposeTimeoutMs;
     private readonly onDeliveryStopped?;
+    private readonly disconnects?;
     constructor(ctx: AgentHost, store: SessionMapStore, config: EngineConfig, log: (line: string) => void, resolveConfig?: (channelId: string) => EngineConfig, options?: {
         disposeTimeoutMs?: number;
         onDeliveryStopped?: (binding: ChatBinding) => void;
+        disconnect?: ChatDisconnectStore;
     });
     get(channelId: ChannelInstanceId, kind: ChatKind, chatId: string): ChatBinding | undefined;
     lookup(channelId: ChannelInstanceId, kind: ChatKind, chatId: string): ChatBinding | undefined;
@@ -109,6 +112,16 @@ export declare class SessionRouter {
     unbindSession(channelId: ChannelInstanceId, kind: ChatKind, chatId: string, sessionId: string): boolean;
     /** 切换绑定后清理：解除本聊天对除 keepSessionId 外全部会话的登记。返回被解除的会话 ID。 */
     unbindOthersForChat(channelId: ChannelInstanceId, kind: ChatKind, chatId: string, keepSessionId?: string): string[];
+    /** 本聊天是否已被显式断开接入：断开期间普通消息一律不提交给 DSH。 */
+    isDisconnected(channelId: ChannelInstanceId, kind: ChatKind, chatId: string): boolean;
+    /**
+     * 断开接入：解除本聊天的全部会话登记并置位。
+     *
+     * 与 `/unbind all` 的差别是「当前会话也解除」且**抑制自动新建**——否则下一条
+     * 普通消息会把会话又建回来。`/new`、`/session`、`/workspace` 或菜单选择会话
+     * 走到 bind/create 时会清掉这个状态。
+     */
+    disconnectChat(channelId: ChannelInstanceId, kind: ChatKind, chatId: string): number;
     /** 静音/取消静音：保留登记但不（或恢复）向聊天投递该会话的输出事件。 */
     setMuted(sessionId: string, muted: boolean): boolean;
     isMuted(sessionId: string): boolean;

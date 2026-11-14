@@ -60,6 +60,10 @@ test('身份改写遇到上游锚点变化会明确报错，而不是产出半�
     + 'const IM_LOCALE_NS = "im-connect"; id: "im-assistant",; id: "im-connect-channels",; '
     + 'id: "im-connect-session-channel",; item.id === "im-connect"; id: "im-connect",\n            order: 20,; '
     + 'item.id === "channels"; id: "channels",\n              label: t("rail.channels"),; '
+    + 'matched.id !== "schedule" && matched.id !== "channels"; '
+    + 'const hasChannelTab = extraTabs.some((item) => item.id === "channels"); '
+    + 'const itemLabel = item.id === "channels"; '
+    + 'registry.getTabs().some((item) => item.id === "channels"); '
     + '"dsh-im-connect:x"; "dsh-im-connect.y"; [dsh-im-connect]; '
     + 'https://github.com/MichengAI/dsh-im-connect/issues; https://github.com/MichengAI/dsh-im-connect',
     { onWarning: (message) => warnings.push(message) },

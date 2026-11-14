@@ -36,6 +36,9 @@ function fixture(options = {}) {
     async rotate(...args) { calls.push(['rotate', ...args]); return { sessionId: 'im:new' } },
     async bind(...args) { calls.push(['bind', ...args]); current = { sessionId: args[3] } },
     rename(...args) { calls.push(['rename', ...args]) },
+    disconnected: false,
+    isDisconnected() { return this.disconnected },
+    disconnectChat() { const removed = this.chatRecords ? this.chatRecords().length : 1; this.disconnected = true; return removed },
   }
   const host = options.locale
     ? { get: (name) => name === 'settings' ? { describe: () => [{ ns: 'locale', value: { preference: options.locale } }] } : services[name] }
@@ -1028,4 +1031,24 @@ test('工作区按钮写「名称 路径」，模型按钮写「provider/model �
   assert.ok(long.endsWith('extra-suffix'), '结尾是具体型号')
   assert.ok(long.includes('…'), '中间用省略号')
   assert.ok([...`1 ${long}`].length <= 40)
+})
+
+test('/disconnect 断开全部接入：重复执行只报状态，/status 明确说已断开', async () => {
+  const f = fixture()
+  const first = await f.run('/disconnect')
+  assert.match(first, /已断开接入：1 个会话已解除/)
+  assert.match(first, /之后的普通消息不会提交给 DSH/)
+  assert.equal(f.router.disconnected, true)
+
+  const again = await f.run('/disconnect')
+  assert.match(again, /已断开接入；发送 \/new 或选择会话即可恢复/)
+
+  // 断开后没有会话：/status 不能落到「当前没有会话」的歧义提示。
+  f.router.lookup = () => undefined
+  assert.match(await f.run('/status'), /接入：已断开/)
+
+  // 帮助与「选择会话」列表都要有入口，命令本身也不接受参数。
+  assert.match(await f.run('/help'), /\/disconnect（或 \/detach）/)
+  assert.match(await f.run('/help'), /监听全局\/指定会话/)
+  await assert.rejects(f.run('/disconnect now'), /不支持参数/)
 })
