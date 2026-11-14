@@ -34,14 +34,17 @@ export declare function isDefiniteSendFailure(error: unknown): boolean;
  * 会话归属判定留在引擎内部，避免两边对「有没有 IM 绑定」理解不一致。
  */
 export interface NotifyWiring {
-    resolveTarget(): ResolvedNotifyTarget | undefined;
+    /** 带会话时按 `/notify` 的会话级名单判定；不带时只看账号全局开关。 */
+    resolveTarget(sessionId?: string): ResolvedNotifyTarget | undefined;
     control?: NotifyControl;
     events?(): NotifyEvents;
     minIntervalMs?: number;
     settleMs?: number;
     bodyChars?: number;
-    /** 子 Agent 是否也推；给函数时每次判定都重读，支持 `/notify subagent on|off` 即时生效。 */
-    includeSubagent?: boolean | (() => boolean);
+    /** 子 Agent 是否也推；给函数时按父会话判定，每次重读，改完立即生效。 */
+    includeSubagent?: boolean | ((parentSessionId?: string) => boolean);
+    /** 该会话被 `/notify` 显式开启：已接入 IM 的会话据此额外推一份摘要。 */
+    isExplicitlyWatched?(sessionId: string): boolean;
     /** 详细模式名单文件；缺省只在进程内生效。 */
     detailFile?: string;
     /** 账号级默认：所有会话按详细渲染。 */
@@ -101,7 +104,7 @@ export declare class ImEngine {
     private readonly topicWrites;
     private readonly notifier?;
     private readonly notifyControl?;
-    /** 子 Agent 监听开关；给函数时每次判定都重读，`/notify subagent on` 改完立即生效。 */
+    /** 子 Agent 监听开关；给函数时按父会话判定，`/notify subagent` 改完立即生效。 */
     private readonly notifyIncludeSubagent?;
     /** 通知目标解析：bridge 的「网页先答」收口要在原推送目标上补一句已结算。 */
     private readonly notifyResolve?;
@@ -138,12 +141,16 @@ export declare class ImEngine {
     private recoverDeliveries;
     private deliveryCommand;
     /**
-     * `/notify`：查看或调整「非 IM 会话动态」的推送目标与监听范围。
+     * `/notify`：监听范围与推送目标。
      *
-     * 默认目标是机器人主人；`/notify here` 把当前聊天显式设为目标，是因为群聊
-     * 和私聊的 openid 不同，用户不该被迫去猜自己的 openid。
-     * `subagent` 是监听范围开关（tlnotify 的 `includeSubagent`）：子 Agent 一多会
-     * 刷屏，默认只听主会话，想要时再打开。
+     * 「监听」＝这个会话的动态要不要推到这里。参数按「范围 + 子命令」组合：
+     * - 无参：状态
+     * - `all`：全部开/关（全开→全关；全关或部分关→全开），不动子 Agent 开关
+     * - `短id`：只监听这个会话——关掉全局，把它写进白名单（已单独开启的别的会话保持）
+     * - `subagent` / `all subagent`：全局子 Agent 开关
+     * - `短id subagent`：这个会话的子 Agent 开关（全局与它都开着才推）
+     * - `on|off [subagent]`：当前正在响应的会话
+     * - `here` / `reset`：推送目标
      */
     private notifyCommand;
     /**
@@ -168,8 +175,10 @@ export declare class ImEngine {
     private cancelInputs;
     /** 该聊天是否已用 `/disconnect` 暂停响应（管理 API 给侧栏图标用）。 */
     isChatDisconnected(channelId: string, kind: ChatKind, chatId: string): boolean;
-    /** 子 Agent 是否也推：与 `observe` 里的过滤同一个开关，等待类通知也照它。 */
+    /** 子 Agent 是否也推：与 `observe` 里的过滤同一套判定，等待类通知也照它。 */
     private watchSubagent;
+    /** 子 Agent 的父会话 id：宿主把它放在 session.header.parentSession 上。 */
+    private parentSessionOf;
     /** 请求是否来自子 Agent 的会话。 */
     private isSubagentRequest;
     /** 宿主会话对象上可能带标题；拿不到就让通知退回会话短 ID。 */

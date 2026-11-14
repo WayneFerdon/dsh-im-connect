@@ -101,22 +101,55 @@ export interface TurnHistoryEntry {
   tools: string[]
 }
 
+/** 状态页里的白名单条目。 */
+export interface NotifySessionView {
+  sessionId: string
+  title?: string
+  /** 会话级开关；缺省（undefined）表示跟随账号全局。 */
+  enabled?: boolean
+  /** 该会话的子 Agent 开关；缺省跟随全局。 */
+  subagent?: boolean
+}
+
+export interface NotifyControlStatus {
+  /** 该账号所在渠道是否具备通知投递能力。 */
+  supported: boolean
+  /** 账号级（全局）开关，也就是 `/notify all` 的「全部」。 */
+  enabled: boolean
+  /** 账号级子 Agent 开关；与 tlnotify 的 `includeSubagent` 同一开关。 */
+  includeSubagent: boolean
+  /** 白名单里被显式开启的会话数（全局关闭时它们仍然会推）。 */
+  watching: number
+  target?: NotifyTarget
+  sessions: NotifySessionView[]
+}
+
 /** `/notify` 的读写入口；账号状态在管理器手里，这里只声明契约。 */
 export interface NotifyControl {
-  status(channelId: string): {
-    /** 该账号所在渠道是否具备通知投递能力。 */
-    supported: boolean
-    enabled: boolean
-    /** 子 Agent 的动态是否也推；与 tlnotify 的 `includeSubagent` 同一开关。 */
-    includeSubagent: boolean
-    target?: NotifyTarget
-  }
+  status(channelId: string): NotifyControlStatus
   set(channelId: string, patch: { chatId?: string; kind?: 'dm' | 'group'; enabled?: boolean; subagent?: boolean; reset?: boolean }): { ok: boolean; error?: string }
+  /** `/notify all`：当前全开就全关，否则（全关或部分关）全开。不动子 Agent 状态。 */
+  toggleAll(channelId: string): { ok: boolean; error?: string; listening?: boolean }
+  /**
+   * 会话级设置。`exclusive` 同时关掉账号全局开关——`/notify <短id>` 的「只监听这个会话」，
+   * 其余没被单独开启的会话自然不再监听。
+   */
+  setSession(
+    channelId: string,
+    sessionId: string,
+    patch: { enabled?: boolean; subagent?: boolean },
+    options?: { title?: string; exclusive?: boolean },
+  ): { ok: boolean; error?: string }
 }
 
 export interface NotifyOptions {
-  /** 当前的推送目标；返回 undefined 表示这个账号还没法推送。 */
-  resolveTarget(): ResolvedNotifyTarget | undefined
+  /**
+   * 当前的推送目标；返回 undefined 表示这个会话（或这个账号）现在不该推。
+   *
+   * 带 `sessionId` 时按会话级名单判断：显式关闭的不推、白名单里的照推、
+   * 其余跟随账号全局开关。
+   */
+  resolveTarget(sessionId?: string): ResolvedNotifyTarget | undefined
   /** 会话是否已有 IM 绑定：有绑定就交给原有被动回复，不再重复推送。 */
   isImBound(sessionId: string): boolean
   /** 用户已明确解除或静音的会话：不再推送，尊重 /unbind 与 /mute 的语义。 */
@@ -134,9 +167,10 @@ export interface NotifyOptions {
   /**
    * 是否也推子 Agent 的事件。默认 false——子 Agent 一多会刷屏。
    *
-   * 给函数是为了运行时开关：`/notify subagent on|off` 改完立即生效，不用重载插件。
+   * 给函数时按**父会话**判定：全局开关与逐会话开关都开着才推（`/notify <id> subagent`），
+   * 每次判定都重读，改完立即生效。
    */
-  includeSubagent?: boolean | (() => boolean)
+  includeSubagent?: boolean | ((parentSessionId?: string) => boolean)
   /** 详细模式名单文件；缺省只在进程内生效。 */
   detailFile?: string
   /** 名单上限，默认 100 个会话。 */
@@ -502,6 +536,8 @@ export class SessionNotifier {
    * 报出「还有 N 个子任务在跑」，否则用户会以为这一轮结束就是全部结束。
    */
   private readonly subagentTracks = new Map<string, SubagentTrack>()
+  /** 子 Agent → 父会话：白名单模式下子任务跟着父会话的监听状态走。 */
+  private readonly subagentParents = new Map<string, string>()
   /** 最近见过的会话：`/detail <短id>` 要靠它把短 id 还原成完整 id。 */
   private readonly known = new Map<string, { title?: string; project?: string }>()
   /** 每个会话最近几轮：详细模式的「最近 N 轮」。 */
@@ -531,15 +567,38 @@ export class SessionNotifier {
     return { ...this.state }
   }
 
-  /** 子 Agent 是否也推：账号级开关随时可能被 `/notify subagent on` 改掉，每次判定都重读。 */
-  private get includeSubagent(): boolean {
+  /**
+   * 子 Agent 是否也推：全局开关与父会话的单独开关都要开着。
+   *
+   * 两个开关随时可能被 `/notify subagent` / `/notify <短id> subagent` 改掉，每次判定都重读。
+   */
+  private includeSubagentFor(parentSessionId?: string): boolean {
     const value = this.options.includeSubagent
-    return (typeof value === 'function' ? value() : value) === true
+    return (typeof value === 'function' ? value(parentSessionId) : value) === true
   }
 
   /** 这个开关对外也要能读：`/notify` 状态页与「为什么没通知」都要靠它。 */
   get subagentEnabled(): boolean {
-    return this.includeSubagent
+    return this.includeSubagentFor()
+  }
+
+  /**
+   * 这个会话现在该不该推：交给目标解析判定（会话级名单 + 账号全局开关）。
+   *
+   * 只问「有没有可用目标」，不真的发送；判定失败时按不推处理。
+   */
+  private watched(sessionId: string): boolean {
+    try {
+      if (this.options.resolveTarget(sessionId) !== undefined) return true
+      // 子 Agent 自己的 id 不会进白名单：父会话被监听时它也照推（还要过子 Agent 开关）。
+      const parent = this.subagentParents.get(sessionId)
+      if (parent && this.options.resolveTarget(parent) !== undefined) return true
+      // 会话被单独关掉、和「根本没有任何推送目标」都会解析失败；后者是配置问题，
+      // 交给 send 记一条「没有可用的推送目标」，否则「为什么没通知」无从定位。
+      return this.options.resolveTarget() === undefined
+    } catch {
+      return false
+    }
   }
 
   /** 账号级默认是否已按详细渲染。 */
@@ -654,7 +713,7 @@ export class SessionNotifier {
    * 已经在 IM 会话里实时投递，非 IM 会话也不需要每个分片推一条。
    */
   observe(
-    session: { id?: string; title?: unknown; origin?: unknown; header?: { cwd?: string } },
+    session: { id?: string; title?: unknown; origin?: unknown; header?: { cwd?: string; parentSession?: string } },
     event: { type?: string; data?: Record<string, unknown> },
   ): void {
     if (this.disposed) return
@@ -663,8 +722,19 @@ export class SessionNotifier {
     if (session.origin === 'subagent') {
       // 先记账：即便不推它自己的通知，主会话收口时也要报「还有几个子任务在跑」。
       this.trackSubagent(id, session, event)
+      const parent = session.header?.parentSession
+      if (parent) {
+        this.subagentParents.delete(id)
+        this.subagentParents.set(id, parent)
+        while (this.subagentParents.size > MAX_KNOWN_SESSIONS) {
+          const oldest = this.subagentParents.keys().next().value
+          if (oldest === undefined) break
+          this.subagentParents.delete(oldest)
+        }
+      }
       // 子 Agent 与主会话是两件事：一次任务里可能有十几个，用户关心的是主会话。
-      if (!this.includeSubagent) {
+      // 「全局 + 该子 Agent 的父会话」两个开关都开着才推。
+      if (!this.includeSubagentFor(session.header?.parentSession)) {
         this.noteSkippedSubagent(id)
         return
       }
@@ -744,6 +814,7 @@ export class SessionNotifier {
   ): Promise<boolean> {
     if (this.disposed || !this.eventSwitches().pending || sessionId === '') return false
     if (this.options.isImBound(sessionId) || this.options.isSuppressed?.(sessionId)) return false
+    if (!this.watched(sessionId)) return false
     const key = `pending:${sessionId}:${kind}:${detail.key ?? ''}`
     if (!this.claim(key, PENDING_REPEAT_MS)) return false
     const snapshot = this.snapshots.get(sessionId)
@@ -831,6 +902,11 @@ export class SessionNotifier {
     }
     // /unbind 是用户对「这个会话不要推」的明确表达，网页侧继续跑也不打扰。
     if (this.options.isSuppressed?.(id)) return
+    // /notify 的会话级名单：没被监听的会话在这里就停住，不用等到发送才发现没有目标。
+    if (!this.watched(id)) {
+      if (kind !== 'end') this.options.log(`[notify] ${id} 不在监听范围，${kind} 不推通知（/notify 查看）`)
+      return
+    }
     if (!this.enabled(kind)) {
       this.options.log(`[notify] 忽略 ${id} 的 ${kind} 通知：notifyEvents 未开启这一类`)
       return
@@ -955,7 +1031,9 @@ export class SessionNotifier {
 
   private async send(sessionId: string, text: string): Promise<void> {
     if (this.disposed) return
-    const resolved = this.options.resolveTarget()
+    const parent = this.subagentParents.get(sessionId)
+    const resolved = this.options.resolveTarget(sessionId)
+      ?? (parent ? this.options.resolveTarget(parent) : undefined)
     const send = resolved?.channel.sendNotification
     if (!resolved || !send) {
       this.state = { ...this.state, failure: { at: this.now(), sessionId, reason: replyText('当前没有可用的推送目标') } }

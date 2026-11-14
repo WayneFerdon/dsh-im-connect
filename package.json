@@ -1,6 +1,6 @@
 {
   "name": "dsh-im-connect-fork",
-  "version": "1.11.3",
+  "version": "1.11.4",
   "description": "DSH IM Connect — 将主流即时通讯平台接入本机 DeepSeek Harness · Connect major messaging platforms to local DeepSeek Harness agents",
   "type": "module",
   "packageManager": "pnpm@11.22.0",

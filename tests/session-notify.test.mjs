@@ -270,13 +270,14 @@ test('审批落在非 IM 会话时只推提醒，不接管宿主决定', async (
   assert.match(sent[0].text, /\[等待审批\]/)
 })
 
-test('/notify 展示目标与实际走通的通路，并只改当前账号配置', async (t) => {
+test('/notify 展示目标与被监听范围，命令只改当前账号', async (t) => {
   const dir = mkdtempSync(join(tmpdir(), 'im-notify-command-'))
   t.after(() => rmSync(dir, { recursive: true, force: true }))
   const store = new SessionMapStore(join(dir, 'sessions.json'))
   const calls = []
   let enabled = true
   let subagent = false
+  let sessions = []
   const target = { channelId: 'qq_1', chatId: 'owner-1', kind: 'dm' }
   const ctx = { on() { return () => {} }, get: () => undefined }
   const engine = new ImEngine(
@@ -286,10 +287,21 @@ test('/notify 展示目标与实际走通的通路，并只改当前账号配置
     {
       resolveTarget: () => ({ target, channel: channel([]) }),
       control: {
-        status: () => ({ supported: true, enabled, includeSubagent: subagent, target }),
+        status: () => ({ supported: true, enabled, includeSubagent: subagent, watching: sessions.filter(item => item.enabled === true).length, sessions, target }),
         set: (channelId, patch) => {
-          calls.push([channelId, patch])
+          calls.push(['set', channelId, patch])
           if (patch.subagent !== undefined) subagent = patch.subagent
+          if (patch.enabled !== undefined) enabled = patch.enabled
+          return { ok: true }
+        },
+        toggleAll: (channelId) => {
+          calls.push(['all', channelId])
+          enabled = !enabled
+          if (!enabled) sessions = []
+          return { ok: true, listening: enabled }
+        },
+        setSession: (channelId, sessionId, patch, extra) => {
+          calls.push(['session', channelId, sessionId, patch, extra])
           return { ok: true }
         },
       },
@@ -298,23 +310,86 @@ test('/notify 展示目标与实际走通的通路，并只改当前账号配置
   t.after(() => engine.dispose())
 
   const channelStub = channel([])
-  const shown = engine.notifyCommand(channelStub, { chatId: 'owner-1', kind: 'dm', text: '/notify' })
-  assert.match(shown, /推送状态：已开启/)
+  const dm = { chatId: 'owner-1', kind: 'dm' }
+  const shown = engine.notifyCommand(channelStub, { ...dm, text: '/notify' })
+  assert.match(shown, /监听：已开启（全部会话）/)
   assert.match(shown, /推送目标：单聊 owner-1/)
-  assert.match(shown, /子 Agent：不监听/)
+  assert.match(shown, /子 Agent：全局不监听/)
   assert.match(shown, /用法：\/notify/)
 
   const here = engine.notifyCommand(channelStub, { chatId: 'g:group-9', kind: 'group', text: '/notify here' })
   assert.match(here, /已把当前聊天设为非 IM 会话的推送目标/)
-  assert.deepEqual(calls.at(-1), ['qq_1', { chatId: 'g:group-9', kind: 'group', enabled: true }])
+  assert.deepEqual(calls.at(-1), ['set', 'qq_1', { chatId: 'g:group-9', kind: 'group', enabled: true }])
 
-  enabled = false
-  engine.notifyCommand(channelStub, { chatId: 'owner-1', kind: 'dm', text: '/notify off' })
-  assert.deepEqual(calls.at(-1), ['qq_1', { enabled: false }])
-  assert.match(engine.notifyCommand(channelStub, { chatId: 'owner-1', kind: 'dm', text: '/notify' }), /推送状态：已关闭/)
+  // /notify all：全开 → 全关；再执行一次回到全开。
+  assert.match(engine.notifyCommand(channelStub, { ...dm, text: '/notify all' }), /已停止监听全部会话/)
+  assert.deepEqual(calls.at(-1), ['all', 'qq_1'])
+  assert.match(engine.notifyCommand(channelStub, { ...dm, text: '/notify all' }), /已监听全部会话/)
+  assert.match(engine.notifyCommand(channelStub, { ...dm, text: '/notify' }), /监听：已开启（全部会话）/)
+
+  // 指定会话：只监听它（exclusive），其余未单独开启的会话关闭。
+  const only = engine.notifyCommand(channelStub, { ...dm, text: '/notify dsh-im-session-2f4a9c1e' })
+  assert.match(only, /已只监听该会话/)
+  assert.deepEqual(calls.at(-1), ['session', 'qq_1', 'dsh-im-session-2f4a9c1e', { enabled: true }, { exclusive: true }])
+
+  // 状态页里列出的短 id 直接可用（不必先在事件里见过这个会话）。
+  sessions = [{ sessionId: 'dsh-im-session-2f4a9c1e', title: '修登录', enabled: true }]
+  assert.match(engine.notifyCommand(channelStub, { ...dm, text: '/notify 2f4a9c1e' }), /已只监听该会话/)
+  assert.deepEqual(calls.at(-1), ['session', 'qq_1', 'dsh-im-session-2f4a9c1e', { enabled: true }, { title: '修登录', exclusive: true }])
+
+  const unknown = engine.notifyCommand(channelStub, { ...dm, text: '/notify no-such' })
+  assert.match(unknown, /没有找到会话 no-such/)
 })
 
-test('/notify subagent：监听范围开关，只改当前账号配置', async (t) => {
+test('/notify on|off：改当前正在响应的会话，没有会话时给出用法', async (t) => {
+  const dir = mkdtempSync(join(tmpdir(), 'im-notify-current-'))
+  t.after(() => rmSync(dir, { recursive: true, force: true }))
+  const store = new SessionMapStore(join(dir, 'sessions.json'))
+  const calls = []
+  const target = { channelId: 'qq_1', chatId: 'owner-1', kind: 'dm' }
+  const ctx = { on() { return () => {} }, get: () => undefined }
+  const engine = new ImEngine(
+    ctx, store, new SeenStore(join(dir, 'seen.json')),
+    { cwd: dir, provider: 'p', model: 'm', agentPreset: '', mergeTimeoutSecs: 1, permissionPreset: '' },
+    () => {}, undefined, undefined, undefined, undefined, undefined, [0], undefined,
+    {
+      resolveTarget: () => ({ target, channel: channel([]) }),
+      control: {
+        status: () => ({ supported: true, enabled: true, includeSubagent: false, watching: 0, sessions: [], target }),
+        set: () => ({ ok: true }),
+        toggleAll: () => ({ ok: true, listening: false }),
+        setSession: (channelId, sessionId, patch, extra) => {
+          calls.push([channelId, sessionId, patch, extra])
+          return { ok: true }
+        },
+      },
+    },
+  )
+  t.after(() => engine.dispose())
+  const channelStub = channel([])
+  const dm = { chatId: 'owner-1', kind: 'dm' }
+
+  // 没有接入会话：不写配置，直接给出可行用法。
+  assert.match(engine.notifyCommand(channelStub, { ...dm, text: '/notify off' }), /还没有接入会话/)
+  assert.equal(calls.length, 0)
+
+  store.upsert('qq_1:dm:owner-1', {
+    sessionId: 'dsh-im-session-7c1d2b9a', channel: 'qq_1', kind: 'dm', chatId: 'owner-1',
+    title: '修一下登录', updatedAt: new Date().toISOString(),
+  })
+  await engine.router.bind('qq_1', 'dm', 'owner-1', 'dsh-im-session-7c1d2b9a', '修一下登录', {})
+
+  assert.match(engine.notifyCommand(channelStub, { ...dm, text: '/notify off' }), /已停止监听当前会话/)
+  assert.deepEqual(calls.at(-1), ['qq_1', 'dsh-im-session-7c1d2b9a', { enabled: false }, { title: '修一下登录' }])
+  assert.match(engine.notifyCommand(channelStub, { ...dm, text: '/notify on' }), /已监听当前会话/)
+  assert.deepEqual(calls.at(-1), ['qq_1', 'dsh-im-session-7c1d2b9a', { enabled: true }, { title: '修一下登录' }])
+  assert.match(engine.notifyCommand(channelStub, { ...dm, text: '/notify off subagent' }), /已关闭当前会话的子 Agent 监听/)
+  assert.deepEqual(calls.at(-1), ['qq_1', 'dsh-im-session-7c1d2b9a', { subagent: false }, { title: '修一下登录' }])
+  assert.match(engine.notifyCommand(channelStub, { ...dm, text: '/notify on subagent' }), /已开启当前会话的子 Agent 监听/)
+  assert.deepEqual(calls.at(-1), ['qq_1', 'dsh-im-session-7c1d2b9a', { subagent: true }, { title: '修一下登录' }])
+})
+
+test('/notify subagent：全局子 Agent 开关，只改当前账号配置', async (t) => {
   const dir = mkdtempSync(join(tmpdir(), 'im-notify-subagent-'))
   t.after(() => rmSync(dir, { recursive: true, force: true }))
   const store = new SessionMapStore(join(dir, 'sessions.json'))
@@ -329,8 +404,14 @@ test('/notify subagent：监听范围开关，只改当前账号配置', async (
     {
       resolveTarget: () => ({ target, channel: channel([]) }),
       control: {
-        status: () => ({ supported: true, enabled: true, includeSubagent, target }),
-        set: (channelId, patch) => { calls.push([channelId, patch]); return { ok: true } },
+        status: () => ({ supported: true, enabled: true, includeSubagent, watching: 0, sessions: [], target }),
+        set: (channelId, patch) => {
+          calls.push([channelId, patch])
+          if (patch.subagent !== undefined) includeSubagent = patch.subagent
+          return { ok: true }
+        },
+        toggleAll: () => ({ ok: true, listening: true }),
+        setSession: () => ({ ok: true }),
       },
     },
   )
@@ -338,20 +419,19 @@ test('/notify subagent：监听范围开关，只改当前账号配置', async (
   const channelStub = channel([])
   const text = body => engine.notifyCommand(channelStub, { chatId: 'owner-1', kind: 'dm', text: body })
 
-  // 不带参数＝只看当前状态，不改配置。
-  assert.match(text('/notify subagent'), /子 Agent 当前：不监听/)
-  assert.equal(calls.length, 0, '不带 on/off 时不写配置')
-
-  assert.match(text('/notify subagent on'), /已监听子 Agent/)
+  // 不带参数是切换（不是只看状态）：关着就打开。
+  assert.match(text('/notify subagent'), /已监听子 Agent/)
   assert.deepEqual(calls.at(-1), ['qq_1', { subagent: true }])
-  includeSubagent = true
-  assert.match(text('/notify'), /子 Agent：已监听/)
+  assert.match(text('/notify'), /子 Agent：全局已监听/)
 
-  // 关掉：配置里留 '0'，而不是删掉——显式关与「没选过」是两件事。
+  // 显式 on/off 仍然接受，配置里留 '0' 而不是删掉——显式关与「没选过」是两件事。
   assert.match(text('/notify subagent off'), /已停止监听子 Agent/)
   assert.deepEqual(calls.at(-1), ['qq_1', { subagent: false }])
-  includeSubagent = false
-  assert.match(text('/notify'), /子 Agent：不监听/)
+  assert.match(text('/notify'), /子 Agent：全局不监听/)
+
+  // all subagent 与不带前缀等价。
+  assert.match(text('/notify all subagent'), /已监听子 Agent/)
+  assert.deepEqual(calls.at(-1), ['qq_1', { subagent: true }])
 })
 
 test('/notify 在渠道不支持时直接说明，不假装可配置', async (t) => {
@@ -862,4 +942,84 @@ test('群聊推送目标不挂审批按钮：拿不到点击者，退回纯文�
   assert.equal(cards.length, 0, '群聊不能挂审批按钮')
   assert.equal(pushed.length, 1)
   assert.match(pushed[0], /请在网页打开该会话处理/)
+})
+
+test('会话级名单：不在监听范围的会话不推，白名单里的照推', async () => {
+  const allowed = new Set(['session-listed'])
+  const sent = []
+  const target = { channelId: 'qq_1', chatId: 'owner-1', kind: 'dm' }
+  const instance = new SessionNotifier({
+    // 不带 sessionId 是账号级查询；带的时候按名单判定。
+    resolveTarget: (sessionId) => sessionId === undefined || allowed.has(sessionId)
+      ? { target, channel: channel(sent) }
+      : undefined,
+    isImBound: () => false,
+    settleMs: 0,
+    log: () => {},
+  })
+  await play(instance, turn('session-muted', 1))
+  assert.equal(sent.length, 0, '不在名单里的会话不推')
+  await play(instance, turn('session-listed', 1))
+  assert.equal(sent.length, 1, '白名单里的会话照推')
+  assert.match(sent[0].text, /\[完成\]/)
+})
+
+test('白名单模式下子 Agent 跟着父会话一起推', async () => {
+  const allowed = new Set(['session-parent'])
+  const sent = []
+  const target = { channelId: 'qq_1', chatId: 'owner-1', kind: 'dm' }
+  const instance = new SessionNotifier({
+    resolveTarget: (sessionId) => sessionId === undefined || allowed.has(sessionId)
+      ? { target, channel: channel(sent) }
+      : undefined,
+    isImBound: () => false,
+    includeSubagent: () => true,
+    settleMs: 0,
+    log: () => {},
+  })
+  for (const item of turn('session-child', 1)) {
+    instance.observe({ ...item.session, origin: 'subagent', header: { parentSession: 'session-parent' } }, item.event)
+  }
+  await flush()
+  assert.equal(sent.length, 1, '子会话自己的 id 不在名单里，但父会话在监听范围内')
+  assert.match(sent[0].text, /\[完成\]/)
+})
+
+test('显式 /notify 开启的已接入会话也推一份摘要，其余已接入的照旧静默', async (t) => {
+  const dir = mkdtempSync(join(tmpdir(), 'im-notify-watched-'))
+  t.after(() => rmSync(dir, { recursive: true, force: true }))
+  const store = new SessionMapStore(join(dir, 'sessions.json'))
+  const sent = []
+  const target = { channelId: 'qq_1', chatId: 'owner-1', kind: 'dm' }
+  const stub = {
+    id: 'qq_1', label: 'QQ', maxMessageLength: 2000,
+    start() {}, stop() {}, status: () => '已连接', setMessageHandler() {},
+    async send(chatId, text) { sent.push({ chatId, text, passive: true }) },
+    async sendNotification(chatId, text) { sent.push({ chatId, text }); return 'active' },
+  }
+  const ctx = { on() { return () => {} }, get: () => undefined }
+  const engine = new ImEngine(
+    ctx, store, new SeenStore(join(dir, 'seen.json')),
+    { cwd: dir, provider: 'p', model: 'm', agentPreset: '', mergeTimeoutSecs: 1, permissionPreset: '' },
+    () => {}, undefined, undefined, undefined, undefined, undefined, [0], undefined,
+    {
+      resolveTarget: () => ({ target, channel: stub }),
+      isExplicitlyWatched: (sessionId) => sessionId === 'session-watched',
+      settleMs: 0,
+    },
+  )
+  t.after(() => engine.dispose())
+  engine.register(stub)
+  await engine.router.bind('qq_1', 'dm', 'owner-1', 'session-watched', '要看进度', {})
+  await engine.router.bind('qq_1', 'dm', 'owner-2', 'session-plain', '不用', {})
+
+  engine.onSessionEvent({ id: 'session-watched' }, { type: 'turn/start', data: { turn: 1 } })
+  engine.onSessionEvent({ id: 'session-watched' }, { type: 'turn/end', data: { turn: 1, reason: { kind: 'completed' } } })
+  engine.onSessionEvent({ id: 'session-plain' }, { type: 'turn/start', data: { turn: 1 } })
+  engine.onSessionEvent({ id: 'session-plain' }, { type: 'turn/end', data: { turn: 1, reason: { kind: 'completed' } } })
+  await flush()
+
+  const notices = sent.filter(item => item.text.includes('[完成]'))
+  assert.equal(notices.length, 1, '只有显式开启的已接入会话额外推摘要')
+  assert.match(notices[0].text, /要看进度|会话 /)
 })

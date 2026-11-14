@@ -56,7 +56,7 @@ export const chatControlHelp = () => [
   replyText('/steer 补充要求 — 提交补充指令'),
   replyText('/queue — 查看队列和操作方法'),
   replyText('/delivery — 查看交付记录和补发方法'),
-  replyText('/notify — 监听全局/指定会话：默认监听全局，所有非 IM 会话的完成、失败与等待都推到这里；子命令：here / on / off / reset / subagent'),
+  replyText('/notify — 监听全局/指定会话：默认监听全局（所有非 IM 会话的完成、失败与等待都推到这里）；子命令：all / 短id / on|off / subagent / here / reset'),
   replyText('/disconnect（或 /detach）— 暂停响应：普通消息不再提交给 DSH，已接入的会话仍照常推送；重新开会话或选择会话后恢复'),
   replyText('/detail [on|off] [短id] — 网页会话通知的详细模式（带提问、最近几轮与工具明细）'),
   replyText('/unbind [序号|ID|all] — 解除本聊天对旧会话的登记，不再推送其输出'),

@@ -52,16 +52,30 @@ export interface TurnHistoryEntry {
     prompt?: string;
     tools: string[];
 }
+/** 状态页里的白名单条目。 */
+export interface NotifySessionView {
+    sessionId: string;
+    title?: string;
+    /** 会话级开关；缺省（undefined）表示跟随账号全局。 */
+    enabled?: boolean;
+    /** 该会话的子 Agent 开关；缺省跟随全局。 */
+    subagent?: boolean;
+}
+export interface NotifyControlStatus {
+    /** 该账号所在渠道是否具备通知投递能力。 */
+    supported: boolean;
+    /** 账号级（全局）开关，也就是 `/notify all` 的「全部」。 */
+    enabled: boolean;
+    /** 账号级子 Agent 开关；与 tlnotify 的 `includeSubagent` 同一开关。 */
+    includeSubagent: boolean;
+    /** 白名单里被显式开启的会话数（全局关闭时它们仍然会推）。 */
+    watching: number;
+    target?: NotifyTarget;
+    sessions: NotifySessionView[];
+}
 /** `/notify` 的读写入口；账号状态在管理器手里，这里只声明契约。 */
 export interface NotifyControl {
-    status(channelId: string): {
-        /** 该账号所在渠道是否具备通知投递能力。 */
-        supported: boolean;
-        enabled: boolean;
-        /** 子 Agent 的动态是否也推；与 tlnotify 的 `includeSubagent` 同一开关。 */
-        includeSubagent: boolean;
-        target?: NotifyTarget;
-    };
+    status(channelId: string): NotifyControlStatus;
     set(channelId: string, patch: {
         chatId?: string;
         kind?: 'dm' | 'group';
@@ -72,10 +86,35 @@ export interface NotifyControl {
         ok: boolean;
         error?: string;
     };
+    /** `/notify all`：当前全开就全关，否则（全关或部分关）全开。不动子 Agent 状态。 */
+    toggleAll(channelId: string): {
+        ok: boolean;
+        error?: string;
+        listening?: boolean;
+    };
+    /**
+     * 会话级设置。`exclusive` 同时关掉账号全局开关——`/notify <短id>` 的「只监听这个会话」，
+     * 其余没被单独开启的会话自然不再监听。
+     */
+    setSession(channelId: string, sessionId: string, patch: {
+        enabled?: boolean;
+        subagent?: boolean;
+    }, options?: {
+        title?: string;
+        exclusive?: boolean;
+    }): {
+        ok: boolean;
+        error?: string;
+    };
 }
 export interface NotifyOptions {
-    /** 当前的推送目标；返回 undefined 表示这个账号还没法推送。 */
-    resolveTarget(): ResolvedNotifyTarget | undefined;
+    /**
+     * 当前的推送目标；返回 undefined 表示这个会话（或这个账号）现在不该推。
+     *
+     * 带 `sessionId` 时按会话级名单判断：显式关闭的不推、白名单里的照推、
+     * 其余跟随账号全局开关。
+     */
+    resolveTarget(sessionId?: string): ResolvedNotifyTarget | undefined;
     /** 会话是否已有 IM 绑定：有绑定就交给原有被动回复，不再重复推送。 */
     isImBound(sessionId: string): boolean;
     /** 用户已明确解除或静音的会话：不再推送，尊重 /unbind 与 /mute 的语义。 */
@@ -93,9 +132,10 @@ export interface NotifyOptions {
     /**
      * 是否也推子 Agent 的事件。默认 false——子 Agent 一多会刷屏。
      *
-     * 给函数是为了运行时开关：`/notify subagent on|off` 改完立即生效，不用重载插件。
+     * 给函数时按**父会话**判定：全局开关与逐会话开关都开着才推（`/notify <id> subagent`），
+     * 每次判定都重读，改完立即生效。
      */
-    includeSubagent?: boolean | (() => boolean);
+    includeSubagent?: boolean | ((parentSessionId?: string) => boolean);
     /** 详细模式名单文件；缺省只在进程内生效。 */
     detailFile?: string;
     /** 名单上限，默认 100 个会话。 */
@@ -228,6 +268,8 @@ export declare class SessionNotifier {
      * 报出「还有 N 个子任务在跑」，否则用户会以为这一轮结束就是全部结束。
      */
     private readonly subagentTracks;
+    /** 子 Agent → 父会话：白名单模式下子任务跟着父会话的监听状态走。 */
+    private readonly subagentParents;
     /** 最近见过的会话：`/detail <短id>` 要靠它把短 id 还原成完整 id。 */
     private readonly known;
     /** 每个会话最近几轮：详细模式的「最近 N 轮」。 */
@@ -243,10 +285,20 @@ export declare class SessionNotifier {
     private disposed;
     constructor(options: NotifyOptions);
     status(): NotifyStatus;
-    /** 子 Agent 是否也推：账号级开关随时可能被 `/notify subagent on` 改掉，每次判定都重读。 */
-    private get includeSubagent();
+    /**
+     * 子 Agent 是否也推：全局开关与父会话的单独开关都要开着。
+     *
+     * 两个开关随时可能被 `/notify subagent` / `/notify <短id> subagent` 改掉，每次判定都重读。
+     */
+    private includeSubagentFor;
     /** 这个开关对外也要能读：`/notify` 状态页与「为什么没通知」都要靠它。 */
     get subagentEnabled(): boolean;
+    /**
+     * 这个会话现在该不该推：交给目标解析判定（会话级名单 + 账号全局开关）。
+     *
+     * 只问「有没有可用目标」，不真的发送；判定失败时按不推处理。
+     */
+    private watched;
     /** 账号级默认是否已按详细渲染。 */
     get detailDefault(): boolean;
     /** 这个会话是否按详细模式渲染：账号默认优先，其次看名单。 */
@@ -305,6 +357,7 @@ export declare class SessionNotifier {
         origin?: unknown;
         header?: {
             cwd?: string;
+            parentSession?: string;
         };
     }, event: {
         type?: string;

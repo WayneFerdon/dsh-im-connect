@@ -16,6 +16,8 @@ test('渠道分组保留归档映射供频道树识别，并保持渠道顺序�
     'telegram-a': { platform: 'telegram' }, 'telegram-b': { platform: 'telegram' } }
   const manager = {
     archivedSessionIds: () => new Set(['archived']), store: { channels },
+    // `/notify` 的会话级名单：这里没有显式开关，全部跟随全局。
+    notifySessions: { get: () => undefined },
     sessions: { list: () => { lists++; return records } },
     platformOf: (id, config) => { platforms++; assert.equal(config, channels[id]); return config.platform },
   }
@@ -35,6 +37,7 @@ test('空会话列表只枚举一次，不返回空渠道', () => {
   let lists = 0
   const manager = {
     archivedSessionIds: () => new Set(), store: { channels: {} },
+    notifySessions: { get: () => undefined },
     sessions: { list: () => { lists++; return [] } }, platformOf: () => { throw new Error('no records') },
   }
   assert.deepEqual(ChannelManager.prototype.channelSessions.call(manager), [])

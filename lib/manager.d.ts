@@ -123,6 +123,8 @@ export declare class ChannelManager {
     private readonly file;
     private readonly stateDir;
     private readonly sessions;
+    /** `/notify` 的会话级名单：白名单与逐会话子 Agent 开关。 */
+    private readonly notifySessions;
     private readonly engine;
     private readonly vault;
     private readonly pairing;
@@ -183,7 +185,13 @@ export declare class ChannelManager {
     /** 指定账号的原始记录；`/notify` 的读写都按「当前账号」走，不跟着第一个账号跑。 */
     private accountEntry;
     private notifyAccount;
+    /**
+     * 解析推送目标。带 `sessionId` 时按会话级名单判定：
+     * 显式关闭的不推、白名单里的照推（哪怕账号全局关着）、其余跟随全局。
+     */
     private notifyTarget;
+    /** 会话级有效开关：显式写过就用它，否则跟随账号全局。 */
+    private sessionNotifyEnabled;
     /**
      * 推送目标的解析顺序：显式配置 → 机器人主人 → 白名单首个用户 → 最近登记的聊天。
      *
@@ -191,6 +199,10 @@ export declare class ChannelManager {
      */
     private resolveNotifyChat;
     private notifyStatus;
+    /** `/notify all`：全开→全关；全关或部分关→全开。子 Agent 设置原样保留。 */
+    private toggleNotifyAll;
+    /** `/notify <短id>` / `/notify on|off` 的会话级写入。 */
+    private setNotifySession;
     /**
      * 子 Agent 是否也监听：账号显式选过就用它，否则用插件配置（`notifySubagent`，默认否）。
      *
@@ -198,6 +210,12 @@ export declare class ChannelManager {
      * 一次任务可能有十几个子 Agent，默认只听主会话。
      */
     private includeSubagent;
+    /**
+     * 某个父会话的子 Agent 是否也监听：全局开关与它自己的开关**都**开着才算。
+     *
+     * 逐会话开关缺省跟随全局，所以不写这一项时行为与旧版一致。
+     */
+    private subagentWatched;
     private setNotify;
     private notifyEvents;
     connect(id: ChannelId, config?: Record<string, string>, settings?: Record<string, unknown>): Promise<{

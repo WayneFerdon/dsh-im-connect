@@ -214,14 +214,17 @@ function holdRemoteSignal(request: { signal?: AbortSignal }): () => void {
  * 会话归属判定留在引擎内部，避免两边对「有没有 IM 绑定」理解不一致。
  */
 export interface NotifyWiring {
-  resolveTarget(): ResolvedNotifyTarget | undefined
+  /** 带会话时按 `/notify` 的会话级名单判定；不带时只看账号全局开关。 */
+  resolveTarget(sessionId?: string): ResolvedNotifyTarget | undefined
   control?: NotifyControl
   events?(): NotifyEvents
   minIntervalMs?: number
   settleMs?: number
   bodyChars?: number
-  /** 子 Agent 是否也推；给函数时每次判定都重读，支持 `/notify subagent on|off` 即时生效。 */
-  includeSubagent?: boolean | (() => boolean)
+  /** 子 Agent 是否也推；给函数时按父会话判定，每次重读，改完立即生效。 */
+  includeSubagent?: boolean | ((parentSessionId?: string) => boolean)
+  /** 该会话被 `/notify` 显式开启：已接入 IM 的会话据此额外推一份摘要。 */
+  isExplicitlyWatched?(sessionId: string): boolean
   /** 详细模式名单文件；缺省只在进程内生效。 */
   detailFile?: string
   /** 账号级默认：所有会话按详细渲染。 */
@@ -279,10 +282,10 @@ export class ImEngine {
   private readonly topicWrites = new KeyedSerialQueue()
   private readonly notifier?: SessionNotifier
   private readonly notifyControl?: NotifyControl
-  /** 子 Agent 监听开关；给函数时每次判定都重读，`/notify subagent on` 改完立即生效。 */
-  private readonly notifyIncludeSubagent?: boolean | (() => boolean)
+  /** 子 Agent 监听开关；给函数时按父会话判定，`/notify subagent` 改完立即生效。 */
+  private readonly notifyIncludeSubagent?: boolean | ((parentSessionId?: string) => boolean)
   /** 通知目标解析：bridge 的「网页先答」收口要在原推送目标上补一句已结算。 */
-  private readonly notifyResolve?: () => ResolvedNotifyTarget | undefined
+  private readonly notifyResolve?: (sessionId?: string) => ResolvedNotifyTarget | undefined
   // Host observers are fire-and-forget: final delivery must finish before turn cleanup.
   private readonly replyFinalization = new KeyedSerialQueue()
 
@@ -308,16 +311,19 @@ export class ImEngine {
   ) {
     this.topicTitles = new TopicTitleStore(topicTitleFile)
     this.notifyControl = notify?.control
-    this.notifyResolve = notify ? () => notify.resolveTarget() : undefined
+    this.notifyResolve = notify ? (sessionId?: string) => notify.resolveTarget(sessionId) : undefined
     this.notifyIncludeSubagent = notify?.includeSubagent
     if (notify) {
       this.notifier = new SessionNotifier({
-        resolveTarget: () => notify.resolveTarget(),
-        isImBound: sessionId => this.router.bindingForSession(sessionId) !== undefined,
+        resolveTarget: (sessionId?: string) => notify.resolveTarget(sessionId),
+        // 已接入的会话交给被动回复；但 `/notify <短id>` 或 `/notify on` 显式要过通知时，
+        // 额外推一份摘要（长任务不想守着网页看）。
+        isImBound: sessionId => this.router.bindingForSession(sessionId) !== undefined
+          && notify.isExplicitlyWatched?.(sessionId) !== true,
         // 解除绑定（/unbind）过的会话保留历史，但用户已表态不要推送。
         isSuppressed: sessionId => this.store.findSession(sessionId)?.detached === true,
         // 等待类通知挂按钮：点了就在 IM 里结算，不用回文字也不用打开网页。
-        sendInteractive: (sessionId, text, choices, valid) => this.pushNotifyChoices(() => notify.resolveTarget(), sessionId, text, choices, valid),
+        sendInteractive: (sessionId, text, choices, valid) => this.pushNotifyChoices(() => notify.resolveTarget(sessionId), sessionId, text, choices, valid),
         host: this.ctx as unknown as { get(name: string): unknown },
         log: line => this.log(line),
         ...(notify.events ? { events: () => notify.events!() } : {}),
@@ -786,12 +792,16 @@ export class ImEngine {
   }
 
   /**
-   * `/notify`：查看或调整「非 IM 会话动态」的推送目标与监听范围。
+   * `/notify`：监听范围与推送目标。
    *
-   * 默认目标是机器人主人；`/notify here` 把当前聊天显式设为目标，是因为群聊
-   * 和私聊的 openid 不同，用户不该被迫去猜自己的 openid。
-   * `subagent` 是监听范围开关（tlnotify 的 `includeSubagent`）：子 Agent 一多会
-   * 刷屏，默认只听主会话，想要时再打开。
+   * 「监听」＝这个会话的动态要不要推到这里。参数按「范围 + 子命令」组合：
+   * - 无参：状态
+   * - `all`：全部开/关（全开→全关；全关或部分关→全开），不动子 Agent 开关
+   * - `短id`：只监听这个会话——关掉全局，把它写进白名单（已单独开启的别的会话保持）
+   * - `subagent` / `all subagent`：全局子 Agent 开关
+   * - `短id subagent`：这个会话的子 Agent 开关（全局与它都开着才推）
+   * - `on|off [subagent]`：当前正在响应的会话
+   * - `here` / `reset`：推送目标
    */
   private notifyCommand(channel: ChannelAdapter, message: ImMessage): string {
     return withReplyLocale(this.ctx, () => {
@@ -799,45 +809,138 @@ export class ImEngine {
       const status = control?.status(channel.id)
       if (!control || !status?.supported) return replyText('当前账号不支持非 IM 会话推送。')
       const runtime = this.notifier?.status()
-      const usage = replyText('用法：/notify；/notify here 把当前聊天设为推送目标；/notify off 关闭；/notify on 开启；/notify subagent on|off 是否监听子 Agent；/notify reset 恢复默认。')
+      const usage = replyText('用法：/notify 查看；/notify all 全部开/关；/notify 短id 只监听该会话；/notify on|off [subagent] 当前会话；/notify subagent 或 短id subagent 子 Agent 开关；/notify here 设推送目标；/notify reset 恢复默认。')
       const parts = message.text.trim().split(/\s+/).slice(1)
       const action = (parts[0] ?? '').toLowerCase()
+      const extra = (parts[1] ?? '').toLowerCase()
+      const third = (parts[2] ?? '').toLowerCase()
+      // 只有 `<范围> subagent on|off` 才允许第三个词；其余一律当用法错误。
+      if (parts.length > 3 || (third && (extra !== 'subagent' || (third !== 'on' && third !== 'off')))) return usage
+      const explicit = third === '' ? undefined : third === 'on'
+
       if (!action) {
         const target = status.target
           ? `${status.target.kind === 'group' ? replyText('群聊') : replyText('单聊')} ${status.target.chatId}`
           : replyText('未设置')
+        const muted = status.sessions.filter(item => item.enabled === false).length
+        // 全局关着时名单就是全部范围；开着时名单只代表「额外要摘要」的几个会话。
+        const listening = status.enabled
+          ? (muted > 0 ? replyText('已开启（{0} 个会话单独关闭）', muted) : replyText('已开启（全部会话）'))
+          : status.watching > 0 ? replyText('已开启（白名单 {0} 个）', status.watching) : replyText('已关闭')
         const lines = [
-          replyText('推送状态：{0}', status.enabled ? replyText('已开启') : replyText('已关闭')),
+          replyText('监听：{0}', listening),
           replyText('推送目标：{0}', target),
-          replyText('子 Agent：{0}', status.includeSubagent ? replyText('已监听') : replyText('不监听')),
+          replyText('子 Agent：{0}', status.includeSubagent ? replyText('全局已监听') : replyText('全局不监听')),
         ]
+        const current = this.router.lookup(channel.id, message.kind ?? 'dm', message.chatId)
+        if (current) {
+          const own = status.sessions.find(item => item.sessionId === current.sessionId)
+          const state = own?.enabled === true ? replyText('已单独开启')
+            : own?.enabled === false ? replyText('已单独关闭') : replyText('跟随全局')
+          lines.push(replyText('本会话：{0}', state))
+          if (own?.subagent !== undefined) {
+            lines.push(replyText('本会话子 Agent：{0}', own.subagent ? replyText('已开启') : replyText('已关闭')))
+          }
+        }
+        if (status.sessions.length > 0) {
+          lines.push(replyText('监听名单：'))
+          for (const item of status.sessions) {
+            const flags = [
+              item.enabled === false ? replyText('已关闭') : '',
+              item.subagent === false ? replyText('子 Agent 关') : '',
+            ].filter(Boolean)
+            const title = item.title ? ` ${item.title.replace(/\s+/g, ' ').trim()}` : ''
+            lines.push(`· ${shortSessionId(item.sessionId)}${title}${flags.length > 0 ? `（${flags.join('、')}）` : ''}`)
+          }
+        }
         if (runtime?.mode) lines.push(replyText('最近投递：{0}', runtime.mode === 'active' ? replyText('主动推送') : replyText('被动回复')))
         if (runtime?.failure) lines.push(replyText('最近失败：{0}', runtime.failure.reason))
         return [...lines, '', usage].join('\n')
       }
-      if (!['here', 'off', 'on', 'reset', 'subagent'].includes(action)) return usage
-      if (action === 'subagent') {
-        const want = (parts[1] ?? '').toLowerCase()
-        if (want !== 'on' && want !== 'off') {
-          return replyText('子 Agent 当前：{0}。用法：/notify subagent on 开启；/notify subagent off 关闭（默认关闭，一次任务可能有十几个子 Agent）。',
-            status.includeSubagent ? replyText('已监听') : replyText('不监听'))
-        }
-        const result = control.set(channel.id, { subagent: want === 'on' })
-        if (!result.ok) return replyText('操作失败：{0}', result.error ?? replyText('请查看本机日志。'))
-        return want === 'on'
-          ? replyText('已监听子 Agent：子 Agent 的完成与失败也会推送。')
-          : replyText('已停止监听子 Agent：只推主会话的动态。')
+
+      const fail = (error?: string) => replyText('操作失败：{0}', error ?? replyText('请查看本机日志。'))
+      const titleOf = (sessionId: string) => {
+        const record = this.store.findSession(sessionId)
+        return record?.title?.trim() || undefined
       }
-      const result = control.set(channel.id, action === 'here'
-        ? { chatId: message.chatId, kind: message.kind === 'group' ? 'group' : 'dm', enabled: true }
-        : action === 'off' ? { enabled: false }
-          : action === 'on' ? { enabled: true }
-            : { reset: true })
-      if (!result.ok) return replyText('操作失败：{0}', result.error ?? replyText('请查看本机日志。'))
-      return action === 'here' ? replyText('已把当前聊天设为非 IM 会话的推送目标。')
-        : action === 'off' ? replyText('已关闭非 IM 会话推送。')
-          : action === 'on' ? replyText('已开启非 IM 会话推送。')
-            : replyText('已恢复默认推送目标。')
+      const label = (sessionId: string, title?: string) => title ? `${title}（${shortSessionId(sessionId)}）` : shortSessionId(sessionId)
+
+      if (action === 'here') {
+        if (extra) return usage
+        const result = control.set(channel.id, { chatId: message.chatId, kind: message.kind === 'group' ? 'group' : 'dm', enabled: true })
+        if (!result.ok) return fail(result.error)
+        return replyText('已把当前聊天设为非 IM 会话的推送目标。')
+      }
+      if (action === 'reset') {
+        if (extra) return usage
+        const result = control.set(channel.id, { reset: true })
+        if (!result.ok) return fail(result.error)
+        return replyText('已恢复默认推送目标与监听范围。')
+      }
+      if (action === 'all' && extra !== 'subagent') {
+        if (extra) return usage
+        const result = control.toggleAll(channel.id)
+        if (!result.ok) return fail(result.error)
+        return result.listening
+          ? replyText('已监听全部会话：所有非 IM 会话的完成、失败与等待都会推到这里。')
+          : replyText('已停止监听全部会话：之后不再推送；用 /notify 短id 可以只开一个。')
+      }
+      if (action === 'subagent' || (action === 'all' && extra === 'subagent')) {
+        // `/notify subagent on|off` 与 `/notify subagent`（切换）两种写法都认。
+        if (action === 'subagent' && extra && extra !== 'on' && extra !== 'off') return usage
+        const want = action === 'subagent'
+          ? (extra === '' ? !status.includeSubagent : extra === 'on')
+          : (explicit ?? !status.includeSubagent)
+        const result = control.set(channel.id, { subagent: want })
+        if (!result.ok) return fail(result.error)
+        return want
+          ? replyText('已监听子 Agent：全局开关已打开；某个会话不想听，可用 /notify 短id subagent 单独关掉。')
+          : replyText('已停止监听子 Agent：全局开关已关闭。')
+      }
+
+      const current = this.router.lookup(channel.id, message.kind ?? 'dm', message.chatId)
+      if (action === 'on' || action === 'off') {
+        const want = action === 'on'
+        if (!current) return replyText('这条聊天还没有接入会话；用 /notify 短id 指定会话，或 /notify all 监听全部。')
+        const title = titleOf(current.sessionId)
+        if (extra === 'subagent') {
+          const result = control.setSession(channel.id, current.sessionId, { subagent: want }, title ? { title } : {})
+          if (!result.ok) return fail(result.error)
+          return want
+            ? replyText('已开启当前会话的子 Agent 监听：还需要全局子 Agent 开关开着才会推。')
+            : replyText('已关闭当前会话的子 Agent 监听：它的子任务不再推送。')
+        }
+        if (extra) return usage
+        const result = control.setSession(channel.id, current.sessionId, { enabled: want }, title ? { title } : {})
+        if (!result.ok) return fail(result.error)
+        return want
+          ? replyText('已监听当前会话（{0}）：它的完成、失败与等待也会推到这里。', label(current.sessionId, title))
+          : replyText('已停止监听当前会话（{0}）。', label(current.sessionId, title))
+      }
+
+      if (extra && extra !== 'subagent') return usage
+      const query = parts[0]!
+      // 短 id 先问 notifier 的已知会话，再退回状态页里列出的名单——名单里的短 id 必须能用。
+      const known = this.notifier?.resolveSession(query)
+      const exact = known ? [] : status.sessions.filter(item => shortSessionId(item.sessionId) === query)
+      const tail = known || exact.length > 0 ? [] : status.sessions.filter(item => item.sessionId.endsWith(query))
+      const listed = exact.length === 1 ? exact[0] : tail.length === 1 ? tail[0] : undefined
+      const resolved = known ?? (listed ? { id: listed.sessionId, ...(listed.title ? { title: listed.title } : {}) } : undefined)
+      const sessionId = resolved?.id ?? (query.length >= 12 ? query : undefined)
+      if (!sessionId) return replyText('没有找到会话 {0}；用 /notify 查看已监听名单，或改用 all / on / off。', parts[0])
+      const title = resolved?.title ?? titleOf(sessionId)
+      if (extra === 'subagent') {
+        const own = status.sessions.find(item => item.sessionId === sessionId)?.subagent
+        const want = explicit ?? own === false
+        const result = control.setSession(channel.id, sessionId, { subagent: want }, title ? { title } : {})
+        if (!result.ok) return fail(result.error)
+        return want
+          ? replyText('已开启该会话的子 Agent 监听（{0}）：还需要全局子 Agent 开关开着才会推。', label(sessionId, title))
+          : replyText('已关闭该会话的子 Agent 监听（{0}）：它的子任务不再推送。', label(sessionId, title))
+      }
+      const result = control.setSession(channel.id, sessionId, { enabled: true }, { ...(title ? { title } : {}), exclusive: true })
+      if (!result.ok) return fail(result.error)
+      return replyText('已只监听该会话（{0}）：全局监听已关闭，其余未单独开启的会话不再推送。', label(sessionId, title))
     })
   }
 
@@ -1039,10 +1142,16 @@ export class ImEngine {
     return this.router.isDisconnected(channelId as never, kind, chatId)
   }
 
-  /** 子 Agent 是否也推：与 `observe` 里的过滤同一个开关，等待类通知也照它。 */
-  private watchSubagent(): boolean {
+  /** 子 Agent 是否也推：与 `observe` 里的过滤同一套判定，等待类通知也照它。 */
+  private watchSubagent(parentSessionId?: string): boolean {
     const value = this.notifyIncludeSubagent
-    return (typeof value === 'function' ? value() : value) === true
+    return (typeof value === 'function' ? value(parentSessionId) : value) === true
+  }
+
+  /** 子 Agent 的父会话 id：宿主把它放在 session.header.parentSession 上。 */
+  private parentSessionOf(req: ApprovalRequestLike | UserQuestionRequestLike): string | undefined {
+    const header = (req.agent?.session as { header?: { parentSession?: unknown } } | undefined)?.header
+    return typeof header?.parentSession === 'string' && header.parentSession ? header.parentSession : undefined
   }
 
   /** 请求是否来自子 Agent 的会话。 */
@@ -1193,7 +1302,7 @@ export class ImEngine {
     if (!sessionId) return next()
     // 子 Agent 的等待同样不推：一次任务十几个子 Agent 排队要权限，刷屏的正是它们。
     // 关掉监听就把决定权原样交回网页，与「非 IM 会话只提醒」之前的做法一致。
-    if (this.isSubagentRequest(req) && !this.watchSubagent()) {
+    if (this.isSubagentRequest(req) && !this.watchSubagent(this.parentSessionOf(req))) {
       this.log(`[notify] 忽略子 Agent 会话 ${sessionId} 的等待审批：子 Agent 监听已关闭（/notify subagent on 可打开）`)
       return next()
     }
@@ -1233,7 +1342,7 @@ export class ImEngine {
         this.broker.cancel(sessionId)
         // 网页上先答了：QQ 里那张按钮卡片还挂着，补一句已结算，别让人白点。
         if (delivered) {
-          const resolved = this.notifyResolve?.()
+          const resolved = this.notifyResolve?.(sessionId)
           const target = resolved?.target
           if (target && resolved.channel) await this.announceSettledInWeb(resolved.channel, target.chatId, '审批').catch(() => undefined)
         }
@@ -1266,7 +1375,7 @@ export class ImEngine {
     // 同理：非 IM 会话的问题只在 IM 里提醒，回答仍回网页做。
     if (!sessionId || !this.router.bindingForSession(sessionId)) {
       // 子 Agent 的提问也不推：与审批、回合收口同一个开关。
-      if (sessionId && !(this.isSubagentRequest(req) && !this.watchSubagent())) {
+      if (sessionId && !(this.isSubagentRequest(req) && !this.watchSubagent(this.parentSessionOf(req)))) {
         const first = Array.isArray(req.questions)
           ? req.questions[0] as { question?: unknown; intent?: { kind?: unknown } } | undefined
           : undefined

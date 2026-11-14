@@ -17,6 +17,7 @@ import { createFileVault, createServiceVault, credentialRef, type CredentialServ
 import { ImEngine } from './engine/gateway.js'
 import { API_BASE, API_PREFIX } from './identity.js'
 import { parseNotifyEvents, type NotifyEvents, type NotifyTarget, type ResolvedNotifyTarget } from './engine/session-notify.js'
+import { NotifySessionStore } from './engine/notify-sessions.js'
 import { SeenStore } from './engine/seen-store.js'
 import { clearWeixinLogin, persistWeixinLogin, readLegacyWeixinBotToken, readWeixinAllowedUserId } from './channels/weixin.js'
 import { normalizeAssistantModel, normalizePermission, normalizeWorkspacePath, type AssistantModel, type PermissionPreset } from './engine/assistant-settings.js'
@@ -292,6 +293,8 @@ export class ChannelManager {
   private readonly file: string
   private readonly stateDir: string
   private readonly sessions: SessionMapStore
+  /** `/notify` 的会话级名单：白名单与逐会话子 Agent 开关。 */
+  private readonly notifySessions: NotifySessionStore
   private readonly engine: ImEngine
   private readonly vault: CredentialVault
   private readonly pairing: PairingHub
@@ -346,6 +349,7 @@ export class ChannelManager {
     this.notifyHistoryTurns = Math.max(0, Math.floor(options.notifyHistoryTurns ?? 3))
     this.file = join(options.stateDir, 'channels.json')
     this.sessions = new SessionMapStore(join(options.stateDir, 'sessions.json'))
+    this.notifySessions = new NotifySessionStore(join(options.stateDir, 'notify-sessions.json'))
     this.log = options.log
     this.load()
     this.applyAssistant(this.store.assistant)
@@ -362,16 +366,19 @@ export class ChannelManager {
       return replyText('未授权：请管理员在设置 → IM助理 中批准你的访问。')
     }, (accountId) => this.accountEngineConfig(accountId), (accountId) => this.store.channels[accountId]?.privateAccess === 'all' ? 'all' : 'approved', (accountId) => normalizeCommandPermissions(this.store.channels[accountId]?.commandPermissions), join(options.stateDir, 'deferred-delivery.json'), undefined, join(options.stateDir, 'topic-titles.json'), this.notifyNonIm ? {
       // 非 IM 会话（网页/桌面发起）没有对话窗口，动态只能靠主动推送；目标按账号配置解析。
-      resolveTarget: () => this.notifyTarget(),
+      resolveTarget: (sessionId?: string) => this.notifyTarget(sessionId),
       control: {
         status: (channelId) => this.notifyStatus(channelId),
         set: (channelId, patch) => this.setNotify(channelId, patch),
+        toggleAll: (channelId) => this.toggleNotifyAll(channelId),
+        setSession: (channelId, sessionId, patch, extra) => this.setNotifySession(channelId, sessionId, patch, extra),
       },
+      isExplicitlyWatched: (sessionId) => this.notifySessions.anyEnabled(sessionId),
       events: () => this.notifyEvents(),
       minIntervalMs: this.notifyMinIntervalMs,
       settleMs: this.notifySettleMs,
       bodyChars: this.notifyBodyChars,
-      includeSubagent: () => this.includeSubagent(),
+      includeSubagent: (parentSessionId?: string) => this.subagentWatched(parentSessionId),
       detailFile: join(options.stateDir, 'notify-detail.json'),
       defaultDetailed: this.notifyDefaultDetailed,
       historyTurns: this.notifyHistoryTurns,
@@ -520,9 +527,12 @@ export class ChannelManager {
       const account = this.store.channels[item.channel]
       const globalListening = this.notifyNonIm && account?.config?.notifyEnabled !== '0'
       const bound = !item.detached
+      const explicit = this.notifySessions.get(item.channel, item.sessionId)?.enabled
+      const enabled = explicit !== undefined ? explicit : account?.config?.notifyEnabled !== '0'
       groups.get(this.platformOf(item.channel, account))?.sessions.push({
         ...item,
-        listening: bound && !globalListening && item.muted !== true,
+        // 全局开着时一律视作「没有单独监听」；全局关着时按会话级有效开关。
+        listening: bound && !globalListening && enabled && item.muted !== true,
         responding: bound && this.engine?.isChatDisconnected?.(item.channel, item.kind, item.chatId) !== true,
       })
     }
@@ -551,15 +561,32 @@ export class ChannelManager {
     return undefined
   }
 
-  private notifyTarget(): ResolvedNotifyTarget | undefined {
+  /**
+   * 解析推送目标。带 `sessionId` 时按会话级名单判定：
+   * 显式关闭的不推、白名单里的照推（哪怕账号全局关着）、其余跟随全局。
+   */
+  private notifyTarget(sessionId?: string): ResolvedNotifyTarget | undefined {
     if (this.disposed) return undefined
-    const found = this.notifyAccount()
-    if (!found) return undefined
-    const [accountId, state] = found
-    const channel = this.running.get(accountId)
-    const chat = this.resolveNotifyChat(accountId, state)
-    if (!channel?.sendNotification || !chat) return undefined
-    return { channel, target: { channelId: accountId, chatId: chat.chatId, kind: chat.kind } }
+    for (const [accountId, state] of Object.entries(this.store.channels)) {
+      if (!state) continue
+      const enabled = sessionId !== undefined
+        ? this.sessionNotifyEnabled(accountId, sessionId)
+        : state.config?.notifyEnabled !== '0'
+      if (!enabled) continue
+      const channel = this.running.get(accountId)
+      if (!channel?.sendNotification) continue
+      const chat = this.resolveNotifyChat(accountId, state)
+      if (!chat) continue
+      return { channel, target: { channelId: accountId, chatId: chat.chatId, kind: chat.kind } }
+    }
+    return undefined
+  }
+
+  /** 会话级有效开关：显式写过就用它，否则跟随账号全局。 */
+  private sessionNotifyEnabled(accountId: string, sessionId: string): boolean {
+    const explicit = this.notifySessions.get(accountId, sessionId)?.enabled
+    if (explicit !== undefined) return explicit
+    return this.store.channels[accountId]?.config?.notifyEnabled !== '0'
   }
 
   /**
@@ -579,16 +606,64 @@ export class ChannelManager {
     return undefined
   }
 
-  private notifyStatus(channelId: string): { supported: boolean; enabled: boolean; includeSubagent: boolean; target?: NotifyTarget } {
+  private notifyStatus(channelId: string) {
     const state = this.store.channels[channelId]
-    if (!state) return { supported: false, enabled: false, includeSubagent: false }
+    if (!state) {
+      return { supported: false, enabled: false, includeSubagent: false, watching: 0, sessions: [] as Array<{ sessionId: string; title?: string; subagent?: boolean }> }
+    }
     const chat = this.resolveNotifyChat(channelId, state)
+    const sessions = this.notifySessions.list(channelId).map(({ sessionId, entry }) => ({
+      sessionId,
+      ...(entry.title ? { title: entry.title } : {}),
+      ...(entry.enabled !== undefined ? { enabled: entry.enabled } : {}),
+      ...(entry.subagent !== undefined ? { subagent: entry.subagent } : {}),
+    }))
     return {
       supported: this.notifyNonIm && typeof this.running.get(channelId)?.sendNotification === 'function',
       enabled: state.config?.notifyEnabled !== '0',
       includeSubagent: this.includeSubagent(channelId),
+      watching: sessions.filter(item => item.enabled === true).length,
+      sessions,
       ...(chat ? { target: { channelId, chatId: chat.chatId, kind: chat.kind } } : {}),
     }
+  }
+
+  /** `/notify all`：全开→全关；全关或部分关→全开。子 Agent 设置原样保留。 */
+  private toggleNotifyAll(channelId: string): { ok: boolean; error?: string; listening?: boolean } {
+    const state = this.store.channels[channelId]
+    if (!state) return { ok: false, error: replyText('账号不存在') }
+    const allOn = state.config?.notifyEnabled !== '0'
+      && this.notifySessions.list(channelId).every(item => item.entry.enabled !== false)
+    const listening = !allOn
+    const result = this.setNotify(channelId, { enabled: listening })
+    if (!result.ok) return result
+    this.notifySessions.clearEnabled(channelId)
+    return { ok: true, listening }
+  }
+
+  /** `/notify <短id>` / `/notify on|off` 的会话级写入。 */
+  private setNotifySession(
+    channelId: string,
+    sessionId: string,
+    patch: { enabled?: boolean; subagent?: boolean },
+    options: { title?: string; exclusive?: boolean } = {},
+  ): { ok: boolean; error?: string } {
+    if (!this.store.channels[channelId]) return { ok: false, error: replyText('账号不存在') }
+    if (options.exclusive && patch.enabled === true) {
+      // 白名单模式：把账号全局关掉，只留显式开启的会话；已单独开启的别的会话不受影响。
+      const child = this.setNotify(channelId, { enabled: false })
+      if (!child.ok) return child
+    }
+    try {
+      this.notifySessions.set(channelId, sessionId, {
+        ...(patch.enabled !== undefined ? { enabled: patch.enabled } : {}),
+        ...(patch.subagent !== undefined ? { subagent: patch.subagent } : {}),
+        ...(options.title ? { title: options.title } : {}),
+      })
+    } catch {
+      return { ok: false, error: replyText('保存失败，请查看本机日志。') }
+    }
+    return { ok: true }
   }
 
   /**
@@ -605,6 +680,21 @@ export class ChannelManager {
     return this.notifySubagentDefault
   }
 
+  /**
+   * 某个父会话的子 Agent 是否也监听：全局开关与它自己的开关**都**开着才算。
+   *
+   * 逐会话开关缺省跟随全局，所以不写这一项时行为与旧版一致。
+   */
+  private subagentWatched(parentSessionId?: string): boolean {
+    // 优先问真正负责推送的账号；白名单模式下全局是关的，退而求其次找一个能推的。
+    const accountId = this.notifyAccount()?.[0]
+      ?? Object.keys(this.store.channels).find(id => typeof this.running.get(id)?.sendNotification === 'function')
+      ?? Object.keys(this.store.channels)[0]
+    if (!this.includeSubagent(accountId)) return false
+    if (!parentSessionId || !accountId) return true
+    return this.notifySessions.get(accountId, parentSessionId)?.subagent !== false
+  }
+
   private setNotify(channelId: string, patch: { chatId?: string; kind?: 'dm' | 'group'; enabled?: boolean; subagent?: boolean; reset?: boolean }): { ok: boolean; error?: string } {
     const state = this.store.channels[channelId]
     if (!state) return { ok: false, error: replyText('账号不存在') }
@@ -614,6 +704,7 @@ export class ChannelManager {
       delete config.notifyChatId
       delete config.notifyEnabled
       delete config.notifySubagent
+      this.notifySessions.clear(channelId)
     }
     if (patch.chatId !== undefined) {
       const chatId = patch.chatId.trim()

@@ -610,8 +610,48 @@ export const commandEnglish = {
   "操作失败：{0}": "Action failed: {0}",
   "账号不存在": "This account does not exist",
   "保存失败，请查看本机日志。": "Saving failed. Check the local logs.",
-  "/notify — 监听全局/指定会话：默认监听全局，所有非 IM 会话的完成、失败与等待都推到这里；子命令：here / on / off / reset / subagent":
-    "/notify — global vs. per-session listening: by default every non-IM session's completion, failure and pending prompts are pushed here; subcommands: here / on / off / reset / subagent",
+  "/notify — 监听全局/指定会话：默认监听全局（所有非 IM 会话的完成、失败与等待都推到这里）；子命令：all / 短id / on|off / subagent / here / reset":
+    "/notify — global vs. per-session listening: by default every non-IM session's completion, failure and pending prompts are pushed here; subcommands: all / <short id> / on|off / subagent / here / reset",
+  "用法：/notify 查看；/notify all 全部开/关；/notify 短id 只监听该会话；/notify on|off [subagent] 当前会话；/notify subagent 或 短id subagent 子 Agent 开关；/notify here 设推送目标；/notify reset 恢复默认。":
+    "Usage: /notify for status; /notify all toggles everything; /notify <short id> watches that session only; /notify on|off [subagent] applies to the current session; /notify subagent or <short id> subagent toggles subagents; /notify here sets the push target; /notify reset restores defaults.",
+  "已开启（白名单 {0} 个）": "on ({0} watched)",
+  "已开启（全部会话）": "on (all sessions)",
+  "已开启（{0} 个会话单独关闭）": "on ({0} session(s) individually off)",
+  "监听：{0}": "Listening: {0}",
+  "全局已监听": "globally on",
+  "全局不监听": "globally off",
+  "已单独开启": "explicitly on",
+  "已单独关闭": "explicitly off",
+  "跟随全局": "follows global",
+  "本会话：{0}": "This session: {0}",
+  "本会话子 Agent：{0}": "Subagents for this session: {0}",
+  "监听名单：": "Watched sessions:",
+  "子 Agent 关": "subagents off",
+  "已恢复默认推送目标与监听范围。": "Restored the default push target and listening scope.",
+  "已监听全部会话：所有非 IM 会话的完成、失败与等待都会推到这里。":
+    "Listening to all sessions: every non-IM session's completion, failure and pending prompt is pushed here.",
+  "已停止监听全部会话：之后不再推送；用 /notify 短id 可以只开一个。":
+    "Stopped listening to all sessions; use /notify <short id> to watch a single one.",
+  "已监听子 Agent：全局开关已打开；某个会话不想听，可用 /notify 短id subagent 单独关掉。":
+    "Subagents enabled globally; use /notify <short id> subagent to turn one session off.",
+  "已停止监听子 Agent：全局开关已关闭。": "Subagent listening disabled globally.",
+  "这条聊天还没有接入会话；用 /notify 短id 指定会话，或 /notify all 监听全部。":
+    "This chat has no bound session; use /notify <short id> or /notify all.",
+  "已开启当前会话的子 Agent 监听：还需要全局子 Agent 开关开着才会推。":
+    "Subagents enabled for the current session; the global subagent switch must also be on.",
+  "已关闭当前会话的子 Agent 监听：它的子任务不再推送。":
+    "Subagents disabled for the current session; its subtasks are no longer pushed.",
+  "已监听当前会话（{0}）：它的完成、失败与等待也会推到这里。":
+    "Now listening to the current session ({0}): its completions, failures and pending prompts are pushed here.",
+  "已停止监听当前会话（{0}）。": "Stopped listening to the current session ({0}).",
+  "没有找到会话 {0}；用 /notify 查看已监听名单，或改用 all / on / off。":
+    "Session {0} was not found; run /notify to see watched sessions, or use all / on / off.",
+  "已开启该会话的子 Agent 监听（{0}）：还需要全局子 Agent 开关开着才会推。":
+    "Subagents enabled for {0}; the global subagent switch must also be on.",
+  "已关闭该会话的子 Agent 监听（{0}）：它的子任务不再推送。":
+    "Subagents disabled for {0}; its subtasks are no longer pushed.",
+  "已只监听该会话（{0}）：全局监听已关闭，其余未单独开启的会话不再推送。":
+    "Now watching only {0}: global listening is off, other sessions are no longer pushed.",
   "/disconnect（或 /detach）— 暂停响应：普通消息不再提交给 DSH，已接入的会话仍照常推送；重新开会话或选择会话后恢复":
     "/disconnect (or /detach) — pause responding: plain messages are no longer submitted to DSH while bound sessions keep pushing; start or select a session to resume",
   "本聊天已暂停响应；发送 /new 或选择会话即可恢复。":
