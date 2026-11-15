@@ -199,6 +199,13 @@ export class SessionRouter {
     return this.chatRecords(channelId, kind, chatId).length
   }
 
+  /** 恢复响应：清掉 `/disconnect` 或新会话默认留下的暂停标记；返回仍在监听的登记数。 */
+  resumeChat(channelId: ChannelInstanceId, kind: ChatKind, chatId: string): number {
+    const key = sessionKeyOf(channelId, kind, chatId)
+    this.disconnects?.set(key, false)
+    return this.chatRecords(channelId, kind, chatId).length
+  }
+
   /** 静音/取消静音：保留登记但不（或恢复）向聊天投递该会话的输出事件。 */
   setMuted(sessionId: string, muted: boolean): boolean {
     const rec = this.store.findSession(sessionId)

@@ -58,6 +58,7 @@ export const chatControlHelp = () => [
   replyText('/delivery — 查看交付记录和补发方法'),
   replyText('/notify — 监听全局/指定会话：默认监听全局（所有非 IM 会话的完成、失败与等待都推到这里）；子命令：all / 短id / on|off / subagent / here / reset'),
   replyText('/disconnect（或 /detach）— 暂停响应：普通消息不再提交给 DSH，已接入的会话仍照常推送；重新开会话或选择会话后恢复'),
+  replyText('/respond（或 /resume）— 查看或切换本聊天的响应：on 恢复、off 暂停（暂停时普通消息不提交）；新开的会话默认不响应'),
   replyText('/detail [on|off] [短id] — 网页会话通知的详细模式（带提问、最近几轮与工具明细）'),
   replyText('/unbind [序号|ID|all] — 解除本聊天对旧会话的登记，不再推送其输出'),
   replyText('/mute 序号或ID — 静音指定会话的推送；/unmute 恢复'),
@@ -241,7 +242,7 @@ export class ChatCommands {
     // 断开接入且没有会话时 /status 仍应可用：它是用户确认「现在到底连没连」的入口，
     // 不能落到「当前没有会话」这种看不出状态的提示。
     if (!current && disconnected && (command === 'status' || command === 'current')) {
-      return replyText('响应：已暂停（会话输出仍会推送）\n普通消息不会提交给 DSH；发送 /new 或选择会话即可恢复。')
+      return replyText('响应：已暂停（会话输出仍会推送）\n普通消息不会提交给 DSH；发送 /respond on 或选择会话即可恢复。')
     }
     const requireCurrent = () => { if (!current) throw new Error(replyText('当前没有会话，请先发送消息或 /new。')); return current.sessionId }
     if (input && ['presets', 'presetlist', 'help', 'new', 'clear', 'disconnect', 'detach', 'workspaces', 'workspacelist', 'models', 'status', 'current', 'stop', 'fork', 'history', 'reasonings', 'reasoninglist', 'export'].includes(command)) throw new Error(replyText('/{0} 暂不支持参数。正确用法：/{1}', command, command))
@@ -370,8 +371,10 @@ export class ChatCommands {
     if (command === 'new' || command === 'clear') {
       if (current && this.host.get('sessionController')) await this.idle(current.sessionId, signal, command)
       const next = await this.router.rotate(channel.id, kind, msg.chatId, msg.username || msg.chatId, { signal })
-      return [replyText('已开启新会话'), await this.newDetails(next, signal), replyText('旧会话已保留，直接发送消息即可开始。')].filter(Boolean).join('\n')
-        + related(replyText('查看旧会话：/sessions'), replyText('查看当前配置：/status'))
+      // 新开的对话默认不响应、不监听：先停住，用户确认后再开，避免新会话立刻接话。
+      this.router.disconnectChat(channel.id, kind, msg.chatId)
+      return [replyText('已开启新会话（默认不响应、不监听）'), await this.newDetails(next, signal), replyText('发送 /respond on 恢复响应，/notify on 开启监听。')].filter(Boolean).join('\n')
+        + related(replyText('旧会话已保留：/sessions'), replyText('查看当前配置：/status'))
     }
     if (command === 'sessions' || command === 'sessionlist') {
       const page = input ? Number(input) : 1
@@ -410,12 +413,34 @@ export class ChatCommands {
       await this.router.bind(channel.id, kind, msg.chatId, id, row.projections?.values?.title || id, await this.agent(id), row.cwd || workspace.items.find((item) => item.sessionIds?.includes(id))?.path)
       return replyText('已切换会话：{0}\n工作区：{1}\n接下来的消息会发送到此会话。', oneLine(row.projections?.values?.title || id), row.cwd || workspace.items.find((item) => item.sessionIds?.includes(id))?.path || replyText('暂时无法读取')) + related(replyText('最近记录：/history'), replyText('重新开始：/new'))
     }
-    if (command === 'disconnect' || command === 'detach') {
-      if (this.router.isDisconnected(channel.id, kind, msg.chatId)) {
-        return replyText('本聊天已暂停响应；发送 /new 或选择会话即可恢复。')
+    if (command === 'respond' || command === 'resume') {
+      const want = (input ?? '').toLowerCase()
+      if (want !== '' && want !== 'on' && want !== 'off') {
+        return replyText('用法：/respond 查看；/respond on 恢复响应；/respond off 暂停响应（等同 /disconnect）。')
+      }
+      if (want === '') {
+        return this.router.isDisconnected(channel.id, kind, msg.chatId)
+          ? replyText('响应：已暂停\n普通消息不会提交给 DSH；发送 /respond on 恢复。')
+          : replyText('响应：开启中\n普通消息会提交给 DSH；发送 /respond off 暂停。')
+      }
+      if (want === 'on') {
+        const kept = this.router.resumeChat(channel.id, kind, msg.chatId)
+        return kept > 0
+          ? replyText('已恢复响应：普通消息会提交给当前会话。')
+          : replyText('已恢复响应：之后再发消息会新建会话。')
       }
       const kept = this.router.disconnectChat(channel.id, kind, msg.chatId)
-      const tail = replyText('之后的普通消息不会提交给 DSH；发送 /new 或选择会话即可恢复。')
+      const tail = replyText('发送 /respond on 或选择会话即可恢复。')
+      return kept
+        ? replyText('已暂停响应：{0} 个会话仍在监听，输出照常送到本聊天。\n{1}', kept, tail)
+        : replyText('已暂停响应：本聊天当前没有在监听的会话。\n{0}', tail)
+    }
+    if (command === 'disconnect' || command === 'detach') {
+      if (this.router.isDisconnected(channel.id, kind, msg.chatId)) {
+        return replyText('本聊天已暂停响应；发送 /respond on 或选择会话即可恢复。')
+      }
+      const kept = this.router.disconnectChat(channel.id, kind, msg.chatId)
+      const tail = replyText('之后的普通消息不会提交给 DSH；发送 /respond on 或选择会话即可恢复。')
       return kept
         ? replyText('已暂停响应：{0} 个会话仍在监听，输出照常送到本聊天。\n{1}', kept, tail)
         : replyText('已暂停响应：本聊天当前没有在监听的会话。\n{0}', tail)
@@ -472,7 +497,8 @@ export class ChatCommands {
       if (!workspace) throw new Error(replyText('没有找到这个已添加的工作区，尚未切换。发送 /workspaces 查看可选项；新目录请先在网页添加。'))
       await this.idle(current?.sessionId, signal, command)
       await this.router.rotate(channel.id, kind, msg.chatId, msg.username || msg.chatId, { cwd: workspace.path, signal })
-      return replyText('已在「{0}」开启新会话。\n工作区：{1}\n旧会话已保留，可以直接发送任务。', oneLine(workspace.title || workspace.path),
+      this.router.disconnectChat(channel.id, kind, msg.chatId)
+      return replyText('已在「{0}」开启新会话（默认不响应、不监听）。\n工作区：{1}\n发送 /respond on 恢复响应，/notify on 开启监听。', oneLine(workspace.title || workspace.path),
           workspace.path) + related(replyText('查看配置：/status'), replyText('切回旧会话：/sessions'))
     }
     if (command === 'models') {
@@ -585,7 +611,7 @@ export class ChatCommands {
       if (!actions.length) actions.push({ label: replyText('刷新状态'), value: '/status' }, { label: replyText('最近记录'), value: '/history' })
       navigation.choices = [...actions.slice(0, 3), { label: replyText('返回菜单'), value: '/menu' }]
       const paused = this.router.isDisconnected(channel.id, kind, msg.chatId)
-      return [...(paused ? [replyText('响应：已暂停（会话输出仍会推送；发送 /new 或选择会话恢复）')] : []),
+      return [...(paused ? [replyText('响应：已暂停（会话输出仍会推送；发送 /respond on 或选择会话恢复）')] : []),
         replyText('会话：{0}', oneLine(row?.projections?.values?.title || sessionId)),
         replyText('状态：{0}', row?.running === true ? replyText('运行中') : row?.running === false ? replyText('空闲') : replyText('暂时无法读取')),
         replyText('工作区：{0}', row?.cwd || replyText('暂时无法读取')),

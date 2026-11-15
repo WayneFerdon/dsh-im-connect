@@ -174,6 +174,7 @@ export declare class ChannelManager {
         sessions: Array<SessionRecord & {
             listening: boolean;
             responding: boolean;
+            notify: boolean;
         }>;
     }[];
     /**
@@ -190,8 +191,15 @@ export declare class ChannelManager {
      * 显式关闭的不推、白名单里的照推（哪怕账号全局关着）、其余跟随全局。
      */
     private notifyTarget;
-    /** 会话级有效开关：显式写过就用它，否则跟随账号全局。 */
+    /**
+     * 会话级有效开关：显式写过就用它，否则看账号默认。
+     *
+     * 账号默认 `notifyDefault` 缺省是关的——新开的对话不再自动推送，
+     * 要用 `/notify all` 或右键「监听」显式开启。
+     */
     private sessionNotifyEnabled;
+    /** 账号默认是否「全部监听」：全局总闸 + 未标记会话默认开。 */
+    private globalListening;
     /**
      * 推送目标的解析顺序：显式配置 → 机器人主人 → 白名单首个用户 → 最近登记的聊天。
      *
@@ -217,6 +225,13 @@ export declare class ChannelManager {
      */
     private subagentWatched;
     private setNotify;
+    /**
+     * 侧栏右键菜单：切换某个会话的监听 / 响应。
+     *
+     * - 监听：写会话级开关（显式开或关），立即影响推送与图标。
+     * - 响应：按聊天处理（暂停普通消息 / 恢复），与 `/respond on|off` 等价。
+     */
+    private setSessionFlags;
     private notifyEvents;
     connect(id: ChannelId, config?: Record<string, string>, settings?: Record<string, unknown>): Promise<{
         ok: boolean;

@@ -1328,13 +1328,14 @@ test('workspace → 普通消息回传 → new → 再回传使用同一创建�
   try {
     send('/workspace chosen')
     await waitFor(() => f.sent.some(item => item.text.includes('开启新会话')))
+    send('/respond on')
+    await waitFor(() => f.sent.filter(item => item.text.includes('已恢复响应')).length === 1)
     send('你好')
     await waitFor(() => f.sent.filter(item => item.text.startsWith('新会话回传')).length === 1)
     send('/new')
-    await waitFor(() => f.sent.some(item => item.text.includes('已开启新会话'))).catch((error) => {
-      console.log('DEBUG new sent:', JSON.stringify(f.sent.map(i => i.text)))
-      throw error
-    })
+    await waitFor(() => f.sent.some(item => item.text.includes('已开启新会话')))
+    send('/respond on')
+    await waitFor(() => f.sent.filter(item => item.text.includes('已恢复响应')).length === 2)
     send('继续')
     await waitFor(() => f.sent.filter(item => item.text.startsWith('新会话回传')).length === 2)
     assert.equal(created.length, 2)
@@ -1494,7 +1495,7 @@ test('多选问答按钮切换选项后显式提交，返回同一 Host 答案�
   assert.deepEqual(await work, { answers: [{ id: 'q', selected: ['A', 'B'] }] })
 })
 
-test('/disconnect 断开会话接入：普通消息不提交，命令仍可用，/new 恢复', async (t) => {
+test('/disconnect 断开会话接入：普通消息不提交，命令仍可用，/respond on 恢复', async (t) => {
   // 新建会话要走工作区挂载链路，照 workspace 用例把宿主服务补齐。
   const services = {
     workspaceController: { async *follow() { yield { value: { items: [{ workspaceId: 'chosen', path: 'D:/chosen', sessionIds: [] }], archivedSessionIds: [] } } } },
@@ -1517,6 +1518,8 @@ test('/disconnect 断开会话接入：普通消息不提交，命令仍可用�
   try {
     send('/workspace chosen')
     await waitFor(() => f.sent.some(item => item.text.includes('开启新会话')))
+    send('/respond on')
+    await waitFor(() => f.sent.filter(item => item.text.includes('已恢复响应')).length === 1)
     send('你好')
     await waitFor(() => echoes() === 1)
 
@@ -1536,13 +1539,14 @@ test('/disconnect 断开会话接入：普通消息不提交，命令仍可用�
     send('/status')
     await waitFor(() => f.sent.some(item => item.text.includes('响应：已暂停')))
 
-    // /new 恢复接入。
-    send('/new')
-    await waitFor(() => f.sent.some(item => item.text.includes('已开启新会话')))
+    // /respond on 恢复响应（/new 现在默认暂停，不再顺带恢复）。
+    send('/respond on')
+    await waitFor(() => f.sent.filter(item => item.text.includes('已恢复响应')).length === 2)
     assert.equal(f.engine.router.isDisconnected('telegram', 'dm', 'user-1'), false)
     send('恢复')
     await waitFor(() => echoes() === 2)
-    assert.equal(created.length, 2)
+    // /respond on 只是恢复响应，不会新建会话（新建是 /new、/workspace 的事）。
+    assert.equal(created.length, 1)
   } finally {
     f.engine.dispose()
   }

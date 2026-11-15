@@ -521,17 +521,17 @@ export class ChannelManager {
     const groups = new Map(CHANNEL_ORDER.map(id => [id, {
       id,
       label: CHANNEL_META[id].label,
-      sessions: [] as Array<SessionRecord & { listening: boolean; responding: boolean }>,
+      sessions: [] as Array<SessionRecord & { listening: boolean; responding: boolean; notify: boolean }>,
     }]))
     for (const item of this.sessions.list()) {
       const account = this.store.channels[item.channel]
-      const globalListening = this.notifyNonIm && account?.config?.notifyEnabled !== '0'
+      const globalListening = this.notifyNonIm && this.globalListening(item.channel)
       const bound = !item.detached
-      const explicit = this.notifySessions.get(item.channel, item.sessionId)?.enabled
-      const enabled = explicit !== undefined ? explicit : account?.config?.notifyEnabled !== '0'
+      const enabled = this.sessionNotifyEnabled(item.channel, item.sessionId)
       groups.get(this.platformOf(item.channel, account))?.sessions.push({
         ...item,
-        // 全局开着时一律视作「没有单独监听」；全局关着时按会话级有效开关。
+        // 菜单里的「监听」用有效开关；图标只在没有全局监听时才算「单独监听」。
+        notify: enabled,
         listening: bound && !globalListening && enabled && item.muted !== true,
         responding: bound && this.engine?.isChatDisconnected?.(item.channel, item.kind, item.chatId) !== true,
       })
@@ -571,7 +571,7 @@ export class ChannelManager {
       if (!state) continue
       const enabled = sessionId !== undefined
         ? this.sessionNotifyEnabled(accountId, sessionId)
-        : state.config?.notifyEnabled !== '0'
+        : this.globalListening(accountId)
       if (!enabled) continue
       const channel = this.running.get(accountId)
       if (!channel?.sendNotification) continue
@@ -582,11 +582,23 @@ export class ChannelManager {
     return undefined
   }
 
-  /** 会话级有效开关：显式写过就用它，否则跟随账号全局。 */
+  /**
+   * 会话级有效开关：显式写过就用它，否则看账号默认。
+   *
+   * 账号默认 `notifyDefault` 缺省是关的——新开的对话不再自动推送，
+   * 要用 `/notify all` 或右键「监听」显式开启。
+   */
   private sessionNotifyEnabled(accountId: string, sessionId: string): boolean {
     const explicit = this.notifySessions.get(accountId, sessionId)?.enabled
     if (explicit !== undefined) return explicit
-    return this.store.channels[accountId]?.config?.notifyEnabled !== '0'
+    const config = this.store.channels[accountId]?.config
+    return config?.notifyDefault === '1' && config?.notifyEnabled !== '0'
+  }
+
+  /** 账号默认是否「全部监听」：全局总闸 + 未标记会话默认开。 */
+  private globalListening(accountId: string): boolean {
+    const config = this.store.channels[accountId]?.config
+    return config?.notifyDefault === '1' && config?.notifyEnabled !== '0'
   }
 
   /**
@@ -609,7 +621,7 @@ export class ChannelManager {
   private notifyStatus(channelId: string) {
     const state = this.store.channels[channelId]
     if (!state) {
-      return { supported: false, enabled: false, includeSubagent: false, watching: 0, sessions: [] as Array<{ sessionId: string; title?: string; subagent?: boolean }> }
+      return { supported: false, enabled: false, defaultListening: false, includeSubagent: false, watching: 0, sessions: [] as Array<{ sessionId: string; title?: string; subagent?: boolean }> }
     }
     const chat = this.resolveNotifyChat(channelId, state)
     const sessions = this.notifySessions.list(channelId).map(({ sessionId, entry }) => ({
@@ -621,6 +633,7 @@ export class ChannelManager {
     return {
       supported: this.notifyNonIm && typeof this.running.get(channelId)?.sendNotification === 'function',
       enabled: state.config?.notifyEnabled !== '0',
+      defaultListening: this.globalListening(channelId),
       includeSubagent: this.includeSubagent(channelId),
       watching: sessions.filter(item => item.enabled === true).length,
       sessions,
@@ -632,10 +645,10 @@ export class ChannelManager {
   private toggleNotifyAll(channelId: string): { ok: boolean; error?: string; listening?: boolean } {
     const state = this.store.channels[channelId]
     if (!state) return { ok: false, error: replyText('账号不存在') }
-    const allOn = state.config?.notifyEnabled !== '0'
+    const allOn = this.globalListening(channelId)
       && this.notifySessions.list(channelId).every(item => item.entry.enabled !== false)
     const listening = !allOn
-    const result = this.setNotify(channelId, { enabled: listening })
+    const result = this.setNotify(channelId, { enabled: listening, defaultListening: listening })
     if (!result.ok) return result
     this.notifySessions.clearEnabled(channelId)
     return { ok: true, listening }
@@ -650,8 +663,8 @@ export class ChannelManager {
   ): { ok: boolean; error?: string } {
     if (!this.store.channels[channelId]) return { ok: false, error: replyText('账号不存在') }
     if (options.exclusive && patch.enabled === true) {
-      // 白名单模式：把账号全局关掉，只留显式开启的会话；已单独开启的别的会话不受影响。
-      const child = this.setNotify(channelId, { enabled: false })
+      // 白名单模式：关掉账号默认（未标记会话不再推），只留显式开启的会话。
+      const child = this.setNotify(channelId, { enabled: false, defaultListening: false })
       if (!child.ok) return child
     }
     try {
@@ -695,7 +708,7 @@ export class ChannelManager {
     return this.notifySessions.get(accountId, parentSessionId)?.subagent !== false
   }
 
-  private setNotify(channelId: string, patch: { chatId?: string; kind?: 'dm' | 'group'; enabled?: boolean; subagent?: boolean; reset?: boolean }): { ok: boolean; error?: string } {
+  private setNotify(channelId: string, patch: { chatId?: string; kind?: 'dm' | 'group'; enabled?: boolean; defaultListening?: boolean; subagent?: boolean; reset?: boolean }): { ok: boolean; error?: string } {
     const state = this.store.channels[channelId]
     if (!state) return { ok: false, error: replyText('账号不存在') }
     const previous = state.config
@@ -703,6 +716,7 @@ export class ChannelManager {
     if (patch.reset) {
       delete config.notifyChatId
       delete config.notifyEnabled
+      delete config.notifyDefault
       delete config.notifySubagent
       this.notifySessions.clear(channelId)
     }
@@ -712,6 +726,7 @@ export class ChannelManager {
       else config.notifyChatId = patch.kind === 'group' && !chatId.startsWith('g:') ? `g:${chatId}` : chatId
     }
     if (patch.enabled !== undefined) config.notifyEnabled = patch.enabled ? '1' : '0'
+    if (patch.defaultListening !== undefined) config.notifyDefault = patch.defaultListening ? '1' : '0'
     if (patch.subagent !== undefined) config.notifySubagent = patch.subagent ? '1' : '0'
     state.config = config
     try {
@@ -721,6 +736,29 @@ export class ChannelManager {
       return { ok: false, error: replyText('保存失败，请查看本机日志。') }
     }
     this.log(`[notify] ${channelId} 推送配置已更新`)
+    return { ok: true }
+  }
+
+  /**
+   * 侧栏右键菜单：切换某个会话的监听 / 响应。
+   *
+   * - 监听：写会话级开关（显式开或关），立即影响推送与图标。
+   * - 响应：按聊天处理（暂停普通消息 / 恢复），与 `/respond on|off` 等价。
+   */
+  private setSessionFlags(sessionId: string, patch: { listening?: boolean; responding?: boolean }): { ok: boolean; error?: string } {
+    const record = this.sessions.findSession(sessionId)
+    if (!record) return { ok: false, error: replyText('这个会话没有接入任何聊天') }
+    if (patch.listening !== undefined) {
+      try {
+        this.notifySessions.set(record.channel, sessionId, { enabled: patch.listening })
+      } catch {
+        return { ok: false, error: replyText('保存失败，请查看本机日志。') }
+      }
+    }
+    if (patch.responding !== undefined) {
+      this.engine.setChatResponding(record.channel, record.kind, record.chatId, patch.responding)
+    }
+    this.log(`[notify] 侧栏切换 ${sessionId}：监听=${patch.listening ?? '不变'} 响应=${patch.responding ?? '不变'}`)
     return { ok: true }
   }
 
@@ -968,6 +1006,28 @@ export class ChannelManager {
             return
           }
           send(405, { ok: false, error: 'method not allowed' })
+          return
+        }
+        if (parts[2] === 'session-flags' && parts.length === 3) {
+          if (method !== 'POST') {
+            send(405, { ok: false, error: 'method not allowed' })
+            return
+          }
+          const body = await readBody()
+          const sessionId = typeof body?.sessionId === 'string' ? body.sessionId.trim() : ''
+          const listening = typeof body?.listening === 'boolean' ? body.listening : undefined
+          const responding = typeof body?.responding === 'boolean' ? body.responding : undefined
+          if (!sessionId || (listening === undefined && responding === undefined)) {
+            send(400, { ok: false, error: '需要 sessionId 以及 listening 或 responding' })
+            return
+          }
+          const result = this.setSessionFlags(sessionId, { listening, responding })
+          if (!result.ok) {
+            send(400, { ok: false, error: result.error })
+            return
+          }
+          // 顺手带回最新分组：客户端拿它刷新图标与菜单状态。
+          send(200, { ok: true, groups: this.channelSessions() })
           return
         }
         if (parts[2] === 'assistant' && parts.length === 3) {

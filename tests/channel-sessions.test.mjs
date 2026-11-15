@@ -18,6 +18,8 @@ test('渠道分组保留归档映射供频道树识别，并保持渠道顺序�
     archivedSessionIds: () => new Set(['archived']), store: { channels },
     // `/notify` 的会话级名单：这里没有显式开关，全部跟随全局。
     notifySessions: { get: () => undefined },
+    // 账号默认监听由配置决定；这个桩没有配置，按「监听中」算。
+    sessionNotifyEnabled: () => true,
     sessions: { list: () => { lists++; return records } },
     platformOf: (id, config) => { platforms++; assert.equal(config, channels[id]); return config.platform },
   }
@@ -25,7 +27,7 @@ test('渠道分组保留归档映射供频道树识别，并保持渠道顺序�
   assert.equal(lists, 1)
   assert.equal(platforms, 5)
   // 侧栏图标用的两个状态：测试桩没有 engine、也不开全局监听 → 全部算监听+响应。
-  const withState = (record) => ({ ...record, listening: true, responding: true })
+  const withState = (record) => ({ ...record, listening: true, responding: true, notify: true })
   assert.deepEqual(groups, [
     { id: 'weixin', label: CHANNEL_META.weixin.label, sessions: [records[1], records[2], records[3]].map(withState) },
     { id: 'telegram', label: CHANNEL_META.telegram.label, sessions: [records[0], records[4]].map(withState) },

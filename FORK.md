@@ -253,7 +253,8 @@ QQ 的主动消息需要机器人拿到权限，且用户在客户端里允许�
     "qq_xxxxxxxx": {
       "config": {
         "notifyChatId": "g:0123456789ABCDEF", // 可选；g: 前缀表示群聊，缺省推给机器人主人
-        "notifyEnabled": "1",                 // "0" 关闭该账号的推送
+        "notifyEnabled": "1",                 // "0" 关闭该账号的推送（白名单模式）
+        "notifyDefault": "0",                 // "1" 未单独设置的会话也默认监听；缺省 "0"（新会话不推）
         "notifySubagent": "0",                // "1" 连子 Agent 一起监听；不写则用插件配置
         "notifyEvents": "end,error,abort,max-tokens,pending" // 可选；空串表示一项都不发
       }
@@ -299,10 +300,12 @@ QQ 的主动消息需要机器人拿到权限，且用户在客户端里允许�
 | `/detail` | 查看账号默认与处于详细模式的会话 |
 | `/detail on <短id>` / `/detail off <短id>` | 按会话升级 / 恢复精简；不带 id 时用当前聊天绑定的会话 |
 | `/brief [短id]` | 等同于 `/detail off` |
-| `/disconnect`（别名 `/detach`） | **暂停响应、继续监听**：普通消息（含附件）不再提交给 DSH、也不回复，已接入会话的输出仍照常送到这里；命令仍可用。`/new`、`/session`、`/workspace` 或菜单里选会话即恢复。状态落盘（`<状态目录>/disconnected.json`，含当时工作区供 `/new` 回原目录），重启后仍有效 |
+| `/disconnect`（别名 `/detach`） | **暂停响应、继续监听**：普通消息（含附件）不再提交给 DSH、也不回复，已接入会话的输出仍照常送到这里；命令仍可用。`/respond on` 或 `/session`（菜单里选会话）即恢复。状态落盘（`<状态目录>/disconnected.json`，含当时工作区供 `/new` 回原目录），重启后仍有效 |
+| `/respond`（别名 `/resume`） | 查看或切换本聊天的响应：`on` 恢复、`off` 暂停（等同 `/disconnect`）。**新开的会话默认暂停**，`/new`、`/workspace` 之后要先 `/respond on` 才会接话 |
+| `/new` / `/workspace <路径>` | 新会话**默认不响应、不监听**：创建后先把聊天置为暂停，并提示 `/respond on`、`/notify on` |
 | `/status`（暂停响应时） | 首行明确写「响应：已暂停」，不再落到「当前没有会话」 |
 
-### 3.3 暂停响应（`/disconnect`）
+### 3.3 暂停响应（`/disconnect` / `/respond`）
 
 「先回我一句，别急着提交」的显式开关，与 `/unbind` 的分工是：
 
@@ -313,7 +316,10 @@ QQ 的主动消息需要机器人拿到权限，且用户在客户端里允许�
 | 恢复方式 | `/new`、`/session`、`/workspace`、菜单选会话 | 同上 |
 
 - 断开后普通消息（文字、图片、文件）一律不提交给 DSH，也不回任何提示；命令仍可用。
-- 恢复靠 `router.bind/create` 自动清标记——`/new`、`/session`、`/workspace` 或菜单里选中任一会话都会清掉。
+- **新开的会话默认暂停**：`/new` 与 `/workspace` 建完就把聊天置为暂停（不接普通消息），
+  `/session` 显式选中已有会话、`/respond on` 才会恢复。首次发消息自动建的会话仍直接回答——
+  否则没有任何入口能把它打开。
+- 恢复：`/respond on` 清掉标记；`/session <序号|ID>` 或菜单里选中会话同样会清掉。
 - **不影响监听全局**：非 IM 会话的动态推送（`/notify`）走另一条通路，照常推送。
 - 状态与当时的工作区写在 `<状态目录>/disconnected.json`，重启 DSH 后仍生效；`/new` 会回到原工作区。
 - `/menu` →「选择会话」列表末尾有「断开接入」按钮，和选会话是同一个决策。
@@ -324,11 +330,13 @@ QQ 的主动消息需要机器人拿到权限，且用户在客户端里允许�
 
 | 层级 | 存在哪里 | 缺省 | 谁能改 |
 | --- | --- | --- | --- |
-| 账号全局（`all`） | `channels.json` 的 `notifyEnabled` | 开 | `/notify all`、`/notify <短id>`（会关掉它）、`/notify reset` |
+| 账号总闸 | `channels.json` 的 `notifyEnabled` | 开 | `/notify all`、`/notify <短id>`（会关掉它）、`/notify reset` |
+| 未标记会话的默认 | `channels.json` 的 `notifyDefault` | **关**（新会话不推） | `/notify all` 一起切换 |
 | 会话级开关 | `<状态目录>/notify-sessions.json` | 跟随全局 | `/notify <短id>`、`/notify on|off` |
 | 会话级子 Agent | 同一个文件 | 跟随全局子 Agent | `/notify <短id> subagent`、`/notify on|off subagent` |
 
-- **有效开关**：会话级写过就用它，否则跟随账号全局。所以「全局关 + 白名单 2 个」等于只监听这 2 个。
+- **有效开关**：会话级写过就用它，否则看 `notifyDefault`（缺省关）。所以**新开的对话默认不监听**；
+  要它推送，用右键菜单「监听」、`/notify on` 或 `/notify <短id>`。`/notify all` 打开的是「默认也监听」。
 - **子 Agent**：账号全局开关 **且** 父会话的开关都开着才推；子 Agent 自己的 id 不进白名单，
   它跟随父会话的监听状态（`/notify <父id>` 之后子任务照推，前提是子 Agent 开关开着）。
 - **已接入的会话**默认交给被动回复，不重复推；只有被显式开启（`/notify on` 或 `/notify <短id>`）
@@ -348,14 +356,28 @@ QQ 的主动消息需要机器人拿到权限，且用户在客户端里允许�
 
 判定口径（服务端 `channelSessions()` 计算，随 `/channels` 轮询下发）：
 
-- **单独监听**：`!detached && !muted`，且**全局监听关闭**才成立——全局监听开着时视作没有单独监听。
+- **单独监听**：`!detached && !muted`、会话级有效开关打开，且**全局默认监听关闭**才成立——
+  全开时视作没有单独监听。新会话默认是关的，所以默认不亮这个状态。
 - **单独响应**：`!detached` 且该聊天未被 `/disconnect` 暂停。
 - `/new` 后旧会话转入历史（detached），两个状态都不算；新会话两者都算。
 
 客户端（`scripts/fork-identity.mjs` 的 `CLIENT_PATCHES`）把状态缓存进成员表，`sessionIconVariant()` 映射成
 `both` / `listen` / `reply` / 空串，空串不加 `data-state`，即保持默认图标。
 
-## 5. 与上游的差异## 5. 与上游的差异
+### 3.5 侧栏右键菜单（监听 / 响应）
+
+会话行的右键菜单由宿主渲染，没有扩展位，客户端按 `MutationObserver` 注入两项（只在本插件接入过的
+会话上出现，普通会话的菜单保持原样）：
+
+| 菜单项 | 作用 | 等价命令 |
+| --- | --- | --- |
+| 监听：开/关 | 写会话级监听开关，立即影响推送与图标 | `/notify on` / `notify off`（当前会话） |
+| 响应：开/关 | 暂停 / 恢复该聊天对普通消息的响应 | `/respond off` / `respond on` |
+
+点击后走 `POST <API_BASE>/session-flags`（`{ sessionId, listening?, responding? }`），
+响应里带回最新 `groups`，客户端复用同一套成员表刷新图标与菜单状态，不需要等下一次轮询。
+
+## 5. 与上游的差异
 
 | 文件 | 变更 |
 | --- | --- |

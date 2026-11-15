@@ -823,8 +823,7 @@ export class ImEngine {
           ? `${status.target.kind === 'group' ? replyText('群聊') : replyText('单聊')} ${status.target.chatId}`
           : replyText('未设置')
         const muted = status.sessions.filter(item => item.enabled === false).length
-        // 全局关着时名单就是全部范围；开着时名单只代表「额外要摘要」的几个会话。
-        const listening = status.enabled
+        const listening = status.defaultListening
           ? (muted > 0 ? replyText('已开启（{0} 个会话单独关闭）', muted) : replyText('已开启（全部会话）'))
           : status.watching > 0 ? replyText('已开启（白名单 {0} 个）', status.watching) : replyText('已关闭')
         const lines = [
@@ -867,7 +866,8 @@ export class ImEngine {
 
       if (action === 'here') {
         if (extra) return usage
-        const result = control.set(channel.id, { chatId: message.chatId, kind: message.kind === 'group' ? 'group' : 'dm', enabled: true })
+        // 设了目标就顺手打开默认监听：否则「目标已设置」却什么都不推。
+        const result = control.set(channel.id, { chatId: message.chatId, kind: message.kind === 'group' ? 'group' : 'dm', enabled: true, defaultListening: true })
         if (!result.ok) return fail(result.error)
         return replyText('已把当前聊天设为非 IM 会话的推送目标。')
       }
@@ -1140,6 +1140,13 @@ export class ImEngine {
   /** 该聊天是否已用 `/disconnect` 暂停响应（管理 API 给侧栏图标用）。 */
   isChatDisconnected(channelId: string, kind: ChatKind, chatId: string): boolean {
     return this.router.isDisconnected(channelId as never, kind, chatId)
+  }
+
+  /** 侧栏右键 / 命令用：开/关某个聊天的响应（等同 `/respond on|off`）。 */
+  setChatResponding(channelId: string, kind: ChatKind, chatId: string, responding: boolean): number {
+    return responding
+      ? this.router.resumeChat(channelId as never, kind, chatId)
+      : this.router.disconnectChat(channelId as never, kind, chatId)
   }
 
   /** 子 Agent 是否也推：与 `observe` 里的过滤同一套判定，等待类通知也照它。 */

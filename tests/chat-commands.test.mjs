@@ -39,6 +39,7 @@ function fixture(options = {}) {
     disconnected: false,
     isDisconnected() { return this.disconnected },
     disconnectChat() { const removed = this.chatRecords ? this.chatRecords().length : 1; this.disconnected = true; return removed },
+    resumeChat() { this.disconnected = false; return this.chatRecords ? this.chatRecords().length : 1 },
   }
   const host = options.locale
     ? { get: (name) => name === 'settings' ? { describe: () => [{ ns: 'locale', value: { preference: options.locale } }] } : services[name] }
@@ -698,7 +699,7 @@ test('工作区成功使用名称并保留路径，模型列表推荐其他模�
   assert.doesNotMatch(await f.run('/workspaces'), /新建并切换：\/workspace 1/)
   assert.match(
     await f.run('/workspace w1'),
-    /已在「旅行计划」开启新会话。\n工作区：D:\\one/)
+    /已在「旅行计划」开启新会话（默认不响应、不监听）。\n工作区：D:\\one/)
   f.services.sessionController.modelCatalog = async () => ({
     default: { provider: 'p', model: 'm' },
     groups: [
@@ -716,7 +717,7 @@ test('工作区成功使用名称并保留路径，模型列表推荐其他模�
   assert.match(await f.run('/models'), /Switch: \/model 2/)
   assert.match(
     await f.run('/workspace w1'),
-    /Started a new session in 旅行计划/)
+    /Opened a new session in "旅行计划" \(paused and not watched by default\)/)
   assert.doesNotMatch(await f.run('/help'), /guide on the web/)
 })
 
@@ -1041,7 +1042,7 @@ test('/disconnect 断开全部接入：重复执行只报状态，/status 明确
   assert.equal(f.router.disconnected, true)
 
   const again = await f.run('/disconnect')
-  assert.match(again, /已暂停响应；发送 \/new 或选择会话即可恢复/)
+  assert.match(again, /已暂停响应；发送 \/respond on 或选择会话即可恢复/)
 
   // 暂停响应且没有会话：/status 不能落到「当前没有会话」的歧义提示。
   f.router.lookup = () => undefined
@@ -1051,4 +1052,22 @@ test('/disconnect 断开全部接入：重复执行只报状态，/status 明确
   assert.match(await f.run('/help'), /\/disconnect（或 \/detach）/)
   assert.match(await f.run('/help'), /监听全局\/指定会话/)
   await assert.rejects(f.run('/disconnect now'), /不支持参数/)
+})
+
+
+test('/respond 切换响应用状态，/new 默认暂停', async () => {
+  const f = fixture()
+  assert.match(await f.run('/respond'), /响应：开启中/)
+  assert.match(await f.run('/respond off'), /已暂停响应/)
+  assert.equal(f.router.disconnected, true)
+  assert.match(await f.run('/respond'), /响应：已暂停/)
+  assert.match(await f.run('/respond on'), /已恢复响应/)
+  assert.equal(f.router.disconnected, false)
+  assert.match(await f.run('/respond maybe'), /用法：\/respond/)
+
+  // 新开的对话默认不响应、不监听，并明确告诉用户怎么打开。
+  const opened = await f.run('/new')
+  assert.match(opened, /已开启新会话（默认不响应、不监听）/)
+  assert.match(opened, /\/respond on 恢复响应，\/notify on 开启监听/)
+  assert.equal(f.router.disconnected, true)
 })

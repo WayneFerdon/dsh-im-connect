@@ -124,6 +124,8 @@ export declare class SessionRouter {
      * @returns 仍在监听的会话登记数。
      */
     disconnectChat(channelId: ChannelInstanceId, kind: ChatKind, chatId: string): number;
+    /** 恢复响应：清掉 `/disconnect` 或新会话默认留下的暂停标记；返回仍在监听的登记数。 */
+    resumeChat(channelId: ChannelInstanceId, kind: ChatKind, chatId: string): number;
     /** 静音/取消静音：保留登记但不（或恢复）向聊天投递该会话的输出事件。 */
     setMuted(sessionId: string, muted: boolean): boolean;
     isMuted(sessionId: string): boolean;

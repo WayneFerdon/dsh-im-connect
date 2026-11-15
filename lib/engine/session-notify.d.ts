@@ -64,8 +64,10 @@ export interface NotifySessionView {
 export interface NotifyControlStatus {
     /** 该账号所在渠道是否具备通知投递能力。 */
     supported: boolean;
-    /** 账号级（全局）开关，也就是 `/notify all` 的「全部」。 */
+    /** 账号级总闸：关掉后只推白名单里的会话。 */
     enabled: boolean;
+    /** 未标记的会话是否默认监听（`/notify all` 打开时也是它）。 */
+    defaultListening: boolean;
     /** 账号级子 Agent 开关；与 tlnotify 的 `includeSubagent` 同一开关。 */
     includeSubagent: boolean;
     /** 白名单里被显式开启的会话数（全局关闭时它们仍然会推）。 */
@@ -80,6 +82,7 @@ export interface NotifyControl {
         chatId?: string;
         kind?: 'dm' | 'group';
         enabled?: boolean;
+        defaultListening?: boolean;
         subagent?: boolean;
         reset?: boolean;
     }): {

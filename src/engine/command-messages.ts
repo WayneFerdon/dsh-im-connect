@@ -610,6 +610,8 @@ export const commandEnglish = {
   "操作失败：{0}": "Action failed: {0}",
   "账号不存在": "This account does not exist",
   "保存失败，请查看本机日志。": "Saving failed. Check the local logs.",
+  "这个会话没有接入任何聊天":
+    "This session is not bound to any chat",
   "/notify — 监听全局/指定会话：默认监听全局（所有非 IM 会话的完成、失败与等待都推到这里）；子命令：all / 短id / on|off / subagent / here / reset":
     "/notify — global vs. per-session listening: by default every non-IM session's completion, failure and pending prompts are pushed here; subcommands: all / <short id> / on|off / subagent / here / reset",
   "用法：/notify 查看；/notify all 全部开/关；/notify 短id 只监听该会话；/notify on|off [subagent] 当前会话；/notify subagent 或 短id subagent 子 Agent 开关；/notify here 设推送目标；/notify reset 恢复默认。":
@@ -652,6 +654,36 @@ export const commandEnglish = {
     "Subagents disabled for {0}; its subtasks are no longer pushed.",
   "已只监听该会话（{0}）：全局监听已关闭，其余未单独开启的会话不再推送。":
     "Now watching only {0}: global listening is off, other sessions are no longer pushed.",
+  "/respond（或 /resume）— 查看或切换本聊天的响应：on 恢复、off 暂停（暂停时普通消息不提交）；新开的会话默认不响应":
+    "/respond (or /resume) — show or toggle responding for this chat: on resumes, off pauses (paused chats stop submitting plain messages); newly opened sessions start paused",
+  "响应：已暂停（会话输出仍会推送）\n普通消息不会提交给 DSH；发送 /respond on 或选择会话即可恢复。":
+    "Responding: paused (session output still pushes)\nPlain messages are not submitted to DSH; send /respond on or select a session to resume.",
+  "本聊天已暂停响应；发送 /respond on 或选择会话即可恢复。":
+    "This chat has paused responding. Send /respond on or select a session to resume.",
+  "之后的普通消息不会提交给 DSH；发送 /respond on 或选择会话即可恢复。":
+    "Plain messages will no longer be submitted to DSH; send /respond on or select a session to resume.",
+  "响应：已暂停（会话输出仍会推送；发送 /respond on 或选择会话恢复）":
+    "Responding: paused (session output still pushes; send /respond on or select a session to resume)",
+  "已开启新会话（默认不响应、不监听）":
+    "New session opened (paused and not watched by default)",
+  "发送 /respond on 恢复响应，/notify on 开启监听。":
+    "Send /respond on to resume responding, /notify on to watch this session.",
+  "旧会话已保留：/sessions":
+    "Previous session kept: /sessions",
+  "已在「{0}」开启新会话（默认不响应、不监听）。\n工作区：{1}\n发送 /respond on 恢复响应，/notify on 开启监听。":
+    "Opened a new session in \"{0}\" (paused and not watched by default).\nWorkspace: {1}\nSend /respond on to resume responding, /notify on to watch this session.",
+  "用法：/respond 查看；/respond on 恢复响应；/respond off 暂停响应（等同 /disconnect）。":
+    "Usage: /respond for status; /respond on to resume; /respond off to pause (same as /disconnect).",
+  "响应：已暂停\n普通消息不会提交给 DSH；发送 /respond on 恢复。":
+    "Responding: paused\nPlain messages are not submitted to DSH; send /respond on to resume.",
+  "响应：开启中\n普通消息会提交给 DSH；发送 /respond off 暂停。":
+    "Responding: on\nPlain messages are submitted to DSH; send /respond off to pause.",
+  "已恢复响应：普通消息会提交给当前会话。":
+    "Responding resumed: plain messages go to the current session.",
+  "已恢复响应：之后再发消息会新建会话。":
+    "Responding resumed: the next message will start a new session.",
+  "发送 /respond on 或选择会话即可恢复。":
+    "Send /respond on or select a session to resume.",
   "/disconnect（或 /detach）— 暂停响应：普通消息不再提交给 DSH，已接入的会话仍照常推送；重新开会话或选择会话后恢复":
     "/disconnect (or /detach) — pause responding: plain messages are no longer submitted to DSH while bound sessions keep pushing; start or select a session to resume",
   "本聊天已暂停响应；发送 /new 或选择会话即可恢复。":

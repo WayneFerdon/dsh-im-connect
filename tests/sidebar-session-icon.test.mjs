@@ -82,15 +82,24 @@ test('默认监听全局：绑定会话只算「单独响应」，不算单独�
   assert.equal(session.responding, true)
 })
 
-test('关闭全局监听后：绑定会话同时算单独监听与单独响应（蓝色）', (t) => {
-  const manager = makeManager(t, { sessions: { 'qq_1:dm:owner': record('s1') }, notifyNonIm: false })
+test('关闭全局监听后：显式开启的绑定会话同时算单独监听与单独响应（蓝色）', (t) => {
+  // 新会话默认不监听；要显示「单独监听」得显式打开（/notify on 或右键菜单）。
+  const manager = makeManager(t, {
+    sessions: { 'qq_1:dm:owner': record('s1') },
+    channels: { qq_1: { config: { notifyEnabled: '0', notifyDefault: '0' } } },
+  })
+  manager.notifySessions.set('qq_1', 's1', { enabled: true })
   const [session] = sessionsOf(manager)
   assert.equal(session.listening, true)
   assert.equal(session.responding, true)
 })
 
-test('/disconnect 暂停响应后：只剩单独监听（白边透明），/new 恢复两者', async (t) => {
-  const manager = makeManager(t, { sessions: { 'qq_1:dm:owner': record('s1') }, notifyNonIm: false })
+test('/disconnect 暂停响应后：只剩单独监听（白边透明），/new 换成默认状态', async (t) => {
+  const manager = makeManager(t, {
+    sessions: { 'qq_1:dm:owner': record('s1') },
+    channels: { qq_1: { config: { notifyEnabled: '0', notifyDefault: '0' } } },
+  })
+  manager.notifySessions.set('qq_1', 's1', { enabled: true })
   manager.engine.router.disconnectChat('qq_1', 'dm', 'owner')
   let [session] = sessionsOf(manager)
   assert.equal(session.listening, true, '暂停响应不影响监听')
@@ -106,7 +115,8 @@ test('/disconnect 暂停响应后：只剩单独监听（白边透明），/new 
   assert.equal(oldRecord.responding, false)
   const fresh = all.find((item) => item.sessionId !== oldId)
   assert.ok(fresh)
-  assert.equal(fresh.listening, true)
+  // 新会话默认不单独监听，也不再算「单独响应」（响应按聊天状态，这里是接续中的聊天）。
+  assert.equal(fresh.listening, false)
   assert.equal(fresh.responding, true)
 })
 

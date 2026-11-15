@@ -276,6 +276,7 @@ test('/notify 展示目标与被监听范围，命令只改当前账号', async 
   const store = new SessionMapStore(join(dir, 'sessions.json'))
   const calls = []
   let enabled = true
+  let defaultListening = true
   let subagent = false
   let sessions = []
   const target = { channelId: 'qq_1', chatId: 'owner-1', kind: 'dm' }
@@ -287,16 +288,18 @@ test('/notify 展示目标与被监听范围，命令只改当前账号', async 
     {
       resolveTarget: () => ({ target, channel: channel([]) }),
       control: {
-        status: () => ({ supported: true, enabled, includeSubagent: subagent, watching: sessions.filter(item => item.enabled === true).length, sessions, target }),
+        status: () => ({ supported: true, enabled, defaultListening, includeSubagent: subagent, watching: sessions.filter(item => item.enabled === true).length, sessions, target }),
         set: (channelId, patch) => {
           calls.push(['set', channelId, patch])
           if (patch.subagent !== undefined) subagent = patch.subagent
           if (patch.enabled !== undefined) enabled = patch.enabled
+          if (patch.defaultListening !== undefined) defaultListening = patch.defaultListening
           return { ok: true }
         },
         toggleAll: (channelId) => {
           calls.push(['all', channelId])
           enabled = !enabled
+          defaultListening = enabled
           if (!enabled) sessions = []
           return { ok: true, listening: enabled }
         },
@@ -319,7 +322,7 @@ test('/notify 展示目标与被监听范围，命令只改当前账号', async 
 
   const here = engine.notifyCommand(channelStub, { chatId: 'g:group-9', kind: 'group', text: '/notify here' })
   assert.match(here, /已把当前聊天设为非 IM 会话的推送目标/)
-  assert.deepEqual(calls.at(-1), ['set', 'qq_1', { chatId: 'g:group-9', kind: 'group', enabled: true }])
+  assert.deepEqual(calls.at(-1), ['set', 'qq_1', { chatId: 'g:group-9', kind: 'group', enabled: true, defaultListening: true }])
 
   // /notify all：全开 → 全关；再执行一次回到全开。
   assert.match(engine.notifyCommand(channelStub, { ...dm, text: '/notify all' }), /已停止监听全部会话/)
@@ -355,7 +358,7 @@ test('/notify on|off：改当前正在响应的会话，没有会话时给出用
     {
       resolveTarget: () => ({ target, channel: channel([]) }),
       control: {
-        status: () => ({ supported: true, enabled: true, includeSubagent: false, watching: 0, sessions: [], target }),
+        status: () => ({ supported: true, defaultListening: true, enabled: true, includeSubagent: false, watching: 0, sessions: [], target }),
         set: () => ({ ok: true }),
         toggleAll: () => ({ ok: true, listening: false }),
         setSession: (channelId, sessionId, patch, extra) => {
@@ -404,7 +407,7 @@ test('/notify subagent：全局子 Agent 开关，只改当前账号配置', asy
     {
       resolveTarget: () => ({ target, channel: channel([]) }),
       control: {
-        status: () => ({ supported: true, enabled: true, includeSubagent, watching: 0, sessions: [], target }),
+        status: () => ({ supported: true, defaultListening: true, enabled: true, includeSubagent, watching: 0, sessions: [], target }),
         set: (channelId, patch) => {
           calls.push([channelId, patch])
           if (patch.subagent !== undefined) includeSubagent = patch.subagent

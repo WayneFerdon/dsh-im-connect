@@ -175,6 +175,8 @@ export declare class ImEngine {
     private cancelInputs;
     /** 该聊天是否已用 `/disconnect` 暂停响应（管理 API 给侧栏图标用）。 */
     isChatDisconnected(channelId: string, kind: ChatKind, chatId: string): boolean;
+    /** 侧栏右键 / 命令用：开/关某个聊天的响应（等同 `/respond on|off`）。 */
+    setChatResponding(channelId: string, kind: ChatKind, chatId: string, responding: boolean): number;
     /** 子 Agent 是否也推：与 `observe` 里的过滤同一套判定，等待类通知也照它。 */
     private watchSubagent;
     /** 子 Agent 的父会话 id：宿主把它放在 session.header.parentSession 上。 */

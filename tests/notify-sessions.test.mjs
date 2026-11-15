@@ -81,8 +81,10 @@ function makeManager(t) {
 
 test('/notify <id> 只监听该会话：全局关掉，已单独开启的兄弟会话保持', (t) => {
   const { manager, dir } = makeManager(t)
-  // 默认跟随全局：谁都能推。
-  assert.ok(manager.notifyTarget('s1'), '默认全局开着，任何会话都有目标')
+  // 新会话默认不监听：没有任何显式开关时谁都不推。
+  assert.equal(manager.notifyTarget('s1'), undefined, '默认不监听')
+  manager.toggleNotifyAll('qq_1')
+  assert.ok(manager.notifyTarget('s1'), '全部开启后才会推')
 
   assert.deepEqual(manager.setNotifySession('qq_1', 's1', { enabled: true }, { exclusive: true }), { ok: true })
   assert.equal(manager.notifyStatus('qq_1').enabled, false, '只监听某个会话时账号全局开关关闭')
@@ -144,4 +146,26 @@ test('/notify reset 连会话级名单一起清空', (t) => {
   manager.setNotify('qq_1', { reset: true })
   assert.equal(manager.notifyStatus('qq_1').enabled, true)
   assert.deepEqual(manager.notifyStatus('qq_1').sessions, [])
+})
+
+test('侧栏切换：监听写会话级开关，响应按聊天暂停/恢复', (t) => {
+  const { manager } = makeManager(t)
+
+  // 监听：显式开启后该会话立刻可推，关闭后不再推。
+  assert.equal(manager.setSessionFlags('s1', { listening: true }).ok, true)
+  assert.equal(manager.notifySessions.get('qq_1', 's1')?.enabled, true)
+  assert.equal(manager.notifyTarget('s1')?.target.chatId, 'owner')
+  assert.equal(manager.setSessionFlags('s1', { listening: false }).ok, true)
+  assert.equal(manager.notifyTarget('s1'), undefined)
+
+  // 响应：按聊天暂停，图标状态随之变化；恢复后回到可响应。
+  assert.equal(manager.setSessionFlags('s1', { responding: false }).ok, true)
+  assert.equal(manager.engine.router.isDisconnected('qq_1', 'dm', 'owner'), true)
+  assert.equal(manager.channelSessions()[0]?.sessions[0]?.responding, false)
+  assert.equal(manager.setSessionFlags('s1', { responding: true }).ok, true)
+  assert.equal(manager.engine.router.isDisconnected('qq_1', 'dm', 'owner'), false)
+  assert.equal(manager.channelSessions()[0]?.sessions[0]?.responding, true)
+
+  // 没有接入聊天的会话不给改。
+  assert.equal(manager.setSessionFlags('session-unknown', { listening: true }).ok, false)
 })
