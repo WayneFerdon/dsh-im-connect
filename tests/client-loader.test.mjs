@@ -31,6 +31,7 @@ test('lib/client.js 经 ModuleLoader 注册完整包名，工厂不向宿主要 
     throw new Error(`unexpected require ${id}`)
   })
   assert.equal(typeof exports.apply, 'function')
-  assert.equal([...exports.inject].join(','), 'slots,sessions,workspaces,locale')
+  // v1.11.8 起会话右键菜单走宿主 contextMenus 服务，注入表新增第五项。
+  assert.equal([...exports.inject].join(','), 'slots,sessions,workspaces,locale,contextMenus')
   assert.equal(required.filter((id) => String(id).includes('antd')).join(','), '')
 })
