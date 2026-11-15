@@ -1037,7 +1037,7 @@ test('工作区按钮写「名称 路径」，模型按钮写「provider/model �
 test('/disconnect 断开全部接入：重复执行只报状态，/status 明确说已断开', async () => {
   const f = fixture()
   const first = await f.run('/disconnect')
-  assert.match(first, /已暂停响应：1 个会话仍在监听/)
+  assert.match(first, /已暂停响应：1 个会话仍登记在本聊天/)
   assert.match(first, /之后的普通消息不会提交给 DSH/)
   assert.equal(f.router.disconnected, true)
 

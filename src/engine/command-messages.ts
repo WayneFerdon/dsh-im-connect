@@ -656,14 +656,14 @@ export const commandEnglish = {
     "Now watching only {0}: global listening is off, other sessions are no longer pushed.",
   "/respond（或 /resume）— 查看或切换本聊天的响应：on 恢复、off 暂停（暂停时普通消息不提交）；新开的会话默认不响应":
     "/respond (or /resume) — show or toggle responding for this chat: on resumes, off pauses (paused chats stop submitting plain messages); newly opened sessions start paused",
-  "响应：已暂停（会话输出仍会推送）\n普通消息不会提交给 DSH；发送 /respond on 或选择会话即可恢复。":
-    "Responding: paused (session output still pushes)\nPlain messages are not submitted to DSH; send /respond on or select a session to resume.",
+  "响应：已暂停（已监听的会话仍会推送）\n普通消息不会提交给 DSH；发送 /respond on 或选择会话即可恢复。":
+    "Responding: paused (watched sessions still push)\nPlain messages are not submitted to DSH; send /respond on or select a session to resume.",
   "本聊天已暂停响应；发送 /respond on 或选择会话即可恢复。":
     "This chat has paused responding. Send /respond on or select a session to resume.",
   "之后的普通消息不会提交给 DSH；发送 /respond on 或选择会话即可恢复。":
     "Plain messages will no longer be submitted to DSH; send /respond on or select a session to resume.",
-  "响应：已暂停（会话输出仍会推送；发送 /respond on 或选择会话恢复）":
-    "Responding: paused (session output still pushes; send /respond on or select a session to resume)",
+  "响应：已暂停（发送 /respond on 或选择会话恢复）":
+    "Responding: paused (send /respond on or select a session to resume)",
   "已开启新会话（默认不响应、不监听）":
     "New session opened (paused and not watched by default)",
   "发送 /respond on 恢复响应，/notify on 开启监听。":
@@ -690,8 +690,8 @@ export const commandEnglish = {
     "This chat has already paused responding. Send /new or select a session to resume.",
   "之后的普通消息不会提交给 DSH；发送 /new 或选择会话即可恢复。":
     "Plain messages will no longer be submitted to DSH; send /new or select a session to resume.",
-  "已暂停响应：{0} 个会话仍在监听，输出照常送到本聊天。\n{1}":
-    "Responding paused: {0} session(s) still listened, output keeps arriving here.\n{1}",
+  "已暂停响应：{0} 个会话仍登记在本聊天。\n{1}":
+    "Responding paused: {0} session(s) still registered in this chat.\n{1}",
   "已暂停响应：本聊天当前没有在监听的会话。\n{0}":
     "Responding paused: this chat has no listened sessions right now.\n{0}",
   "响应：已暂停（会话输出仍会推送）\n普通消息不会提交给 DSH；发送 /new 或选择会话即可恢复。":
