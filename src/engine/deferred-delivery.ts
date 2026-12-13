@@ -35,7 +35,11 @@ export function recoverTurn(events: Event[], requestId: string, skipInterimText 
       if (text) replies.push(text)
       if (replies.reduce((size, value) => size + value.length, 0) > 1_000_000) return undefined
     }
-    if (event.type === 'turn/end' && data?.turn === target) return { turn: target!, text: replies.join('\n\n'), kind: data?.reason?.kind ?? 'unknown' }
+    if (event.type === 'turn/end' && data?.turn === target) {
+      // 判据与实时路径完全一致：整轮只有过渡叙述时，text 为空就返回空正文，
+      // 交给调用方发收尾提示；绝不再把过程预告（「准备执行下一步」）包装成结论补发。
+      return { turn: target!, text: replies.join('\n\n'), kind: data?.reason?.kind ?? 'unknown' }
+    }
   }
 }
 
@@ -86,6 +90,20 @@ export class DeferredDelivery {
     try { this.flush() } catch (error) { this.entries = previous; throw error }
     this.active.add(id)
   }
+  /** Persist a stable completion notice before attempting platform I/O. */
+  beginNotice(id: string, sessionId: string, channelId: string, message: ImMessage, text: string, turn?: number): boolean {
+    if (this.entries.some(entry => entry.id === id)) return false
+    this.begin(id, sessionId, channelId, message)
+    try {
+      this.patch(id, { text, turn, status: 'unknown' })
+      this.active.delete(id)
+    } catch (error) {
+      this.entries = this.entries.filter(entry => entry.id !== id)
+      try { this.flush() } catch { this.quarantined.add(id) }
+      throw error
+    }
+    return true
+  }
   reject(id: string, definite = false): void {
     try { this.patch(id, { status: definite ? 'rejected' : 'unknown' }) }
     catch (error) { this.quarantined.add(id); throw error }
@@ -97,6 +115,9 @@ export class DeferredDelivery {
     if (Object.entries(update).every(([key, value]) => Object.is((entry as any)[key], value))) return
     const previous = { ...entry }
     Object.assign(entry, update)
+    for (const [key, value] of Object.entries(update)) {
+      if (value === undefined) delete (entry as any)[key]
+    }
     try { this.flush() } catch (error) {
       for (const key of Object.keys(entry)) delete (entry as any)[key]
       Object.assign(entry, previous)
@@ -106,6 +127,20 @@ export class DeferredDelivery {
   claim(sessionId: string, turn: number, requestId: string): void {
     for (const e of this.entries) if (e.sessionId === sessionId && e.id === requestId && e.turn === undefined) this.patch(e.id, { turn })
   }
+  /** Save authoritative reply text before platform I/O, independent of later history availability. */
+  preserveText(sessionId: string, turn: number | undefined, text: string): void {
+    if (!Number.isSafeInteger(turn) || !text) return
+    if (text.length > 1_000_000) return
+    for (const entry of this.entries) {
+      if (entry.sessionId !== sessionId || entry.turn !== turn || !this.active.has(entry.id)
+        || ['blocked', 'expired', 'rejected', 'sent'].includes(entry.status)) continue
+      const current = entry.text ? entry.text.split('\n\n') : []
+      if (!current.includes(text)) current.push(text)
+      const accumulated = current.join('\n\n')
+      if (accumulated.length > 1_000_000) continue
+      this.patch(entry.id, { text: accumulated, parts: undefined })
+    }
+  }
   liveStart(sessionId: string, turn: number): string[] {
     const ids = this.entries.filter(e => e.sessionId === sessionId && e.turn === turn && this.active.has(e.id) && !['blocked', 'expired'].includes(e.status)).map(e => e.id)
     for (const id of ids) this.patch(id, { status: 'unknown' })
@@ -113,14 +148,14 @@ export class DeferredDelivery {
   }
   /**
    * 实时投递收口。`ok` 表示全部确认送达；`rejected` 表示一片都没送到、
-   * 且每次失败都是平台明确拒绝（服务端已应答），此时不存在「可能已送达」
+   * 且每次失败都明确未提交或被平台拒绝，此时不存在「可能已送达」
    * 的歧义，直接置为 `ready`，交回 30s 巡检自动补发。
    * 其余失败保持 `unknown`，不猜测、不自动重发。
    */
   complete(sessionId: string, turn: number, ok: boolean, rejected = false): void {
     for (const e of this.entries) if (e.sessionId === sessionId && e.turn === turn && this.active.has(e.id)) {
       // waiting 表示实时路径根本未发送，留给冷读取；unknown 不猜测为失败。
-      if (e.status === 'unknown' && ok) this.patch(e.id, { status: 'sent' })
+      if (e.status === 'unknown' && ok) this.patch(e.id, { status: 'sent', text: undefined, parts: undefined })
       else if (e.status === 'unknown' && rejected) this.patch(e.id, { status: 'ready' })
       this.active.delete(e.id)
     }
@@ -157,26 +192,37 @@ export class DeferredDelivery {
       }
       if (!valid(entry)) { this.patch(id, { status: 'blocked' }); return }
       const duplicate = this.entries.find(e => e.id !== id && e.sessionId === entry.sessionId && e.turn !== undefined && e.turn === entry.turn && ['sent', 'unknown', 'sending'].includes(e.status))
-      if (duplicate && !explicit) { this.patch(id, { status: duplicate.status === 'sent' ? 'sent' : 'unknown' }); return }
+      if (duplicate && !explicit) {
+        this.patch(id, {
+          status: duplicate.status === 'sent' ? 'sent' : 'unknown',
+          ...(duplicate.status === 'sent' ? { text: undefined, parts: undefined } : {}),
+        })
+        return
+      }
       if (!entry.parts) this.patch(id, { parts: chunks(entry.text!) })
       const parts = entry.parts!
-      if (!parts.length) { this.patch(id, { status: 'sent' }); return }
+      if (!parts.length) { this.patch(id, { status: 'sent', text: undefined, parts: undefined }); return }
       for (let index = entry.offset; index < parts.length; index++) {
         if (!valid(entry)) { this.patch(id, { status: 'blocked' }); return }
         this.patch(id, { status: 'sending' })
         try { await send(entry, parts[index]!) }
         catch (error) {
           // 只有适配器明确确认请求未提交时才保留自动恢复资格。
-          this.patch(id, { status: error instanceof DeliveryUnavailable ? 'ready' : 'unknown' })
+          this.patch(id, { status: error instanceof DeliveryUnavailable || error instanceof DeliveryRejected ? 'ready' : 'unknown' })
           return
         }
         const blocked = (entry.status as string) === 'blocked'
-        this.patch(id, { offset: index + 1, status: blocked ? 'blocked' : index + 1 === parts.length ? 'sent' : 'ready' })
+        this.patch(id, {
+          offset: index + 1,
+          status: blocked ? 'blocked' : index + 1 === parts.length ? 'sent' : 'ready',
+          ...(index + 1 === parts.length ? { text: undefined, parts: undefined } : {}),
+        })
         if (blocked) return
       }
     })
   }
 }
+/** Trusted adapter evidence that no request was submitted; not a generic network failure. */
 export class DeliveryUnavailable extends Error {}
 
 /**
@@ -193,5 +239,5 @@ export class DeliveryRejected extends Error {
  * 整条重发会让用户看到重复内容，因此退化为结果不明的普通错误。
  */
 export function afterPartialDelivery(error: unknown): unknown {
-  return error instanceof DeliveryRejected ? new Error(error.message, { cause: error }) : error
+  return error instanceof DeliveryRejected || error instanceof DeliveryUnavailable ? new Error(error.message, { cause: error }) : error
 }

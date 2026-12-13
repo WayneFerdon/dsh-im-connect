@@ -73,10 +73,34 @@ const CLIENT_PATCHES = [
     to: 'const inject = ["slots", "sessions", "workspaces", "locale", "contextMenus"];',
   },
   {
-    what: '侧栏会话图标：记录每个会话的单独监听/响应状态',
+    what: "侧栏会话图标：声明 session states",
     required: true,
-    from: "    let channelSessionIds = new Set();\n    let channelSessionChannels = new Map();\n    let channelMembershipRevision = 0;\n    const channelMembershipListeners = new Set();\n    function updateChannelMembership(groups) {\n      const next = new Set();\n      const channels = new Map();\n      for (const group of groups) {\n        for (const session of group.sessions || []) {\n          next.add(session.sessionId);\n          channels.set(String(session.sessionId), group.id);\n        }\n      }\n      let changed = next.size !== channelSessionIds.size || [...next].some(id => !channelSessionIds.has(id));\n      if (!changed) {\n        for (const [id, channel] of channels) {\n          if (channelSessionChannels.get(id) !== channel) { changed = true; break; }\n        }\n      }\n      if (changed) {\n        channelSessionIds = next;\n        channelSessionChannels = channels;\n        channelMembershipRevision += 1;\n        for (const listener of channelMembershipListeners) listener();\n      }\n      try { requestHostSessionRefresh(changed); } catch { /* 下次频道轮询继续重试 */ }\n    }\n    /** IM 会话 ID 包含账号实例；接口映射兼容沿用普通 ID 的已接入会话。 */\n    function channelIdOfSession(sessionId) {\n      const value = String(sessionId || \"\");\n      const mapped = channelSessionChannels.get(value);\n      if (mapped) return mapped;\n      // 统一 UUID 不含渠道信息，映射未到达前只能返回空；旧语义 ID 仍可从字符串反解。\n      if (!value.startsWith(\"im:\")) return undefined;\n      const rest = value.slice(3);\n      const split = rest.indexOf(\":\");\n      const instance = split > 0 ? rest.slice(0, split) : rest;\n      const platform = instance.split(\"_\", 1)[0];\n      return platform || undefined;\n    }\n",
-    to: "    let channelSessionIds = new Set();\n    let channelSessionChannels = new Map();\n    let channelSessionStates = new Map();\n    let channelMembershipRevision = 0;\n    const channelMembershipListeners = new Set();\n    function updateChannelMembership(groups) {\n      const next = new Set();\n      const channels = new Map();\n      const states = new Map();\n      for (const group of groups) {\n        for (const session of group.sessions || []) {\n          const id = String(session.sessionId);\n          next.add(id);\n          channels.set(id, group.id);\n          states.set(id, { listening: session.listening === true, responding: session.responding === true, notify: session.notify === true });\n        }\n      }\n      let changed = next.size !== channelSessionIds.size || [...next].some(id => !channelSessionIds.has(id));\n      if (!changed) {\n        for (const [id, channel] of channels) {\n          if (channelSessionChannels.get(id) !== channel) { changed = true; break; }\n        }\n      }\n      if (!changed) {\n        for (const [id, state] of states) {\n          const prev = channelSessionStates.get(id);\n          if (!prev || prev.listening !== state.listening || prev.responding !== state.responding || prev.notify !== state.notify) { changed = true; break; }\n        }\n      }\n      if (changed) {\n        channelSessionIds = next;\n        channelSessionChannels = channels;\n        channelSessionStates = states;\n        channelMembershipRevision += 1;\n        for (const listener of channelMembershipListeners) listener();\n      }\n      try { requestHostSessionRefresh(changed); } catch { /* 下次频道轮询继续重试 */ }\n    }\n    /** IM 会话 ID 包含账号实例；接口映射兼容沿用普通 ID 的已接入会话。 */\n    function channelIdOfSession(sessionId) {\n      const value = String(sessionId || \"\");\n      const mapped = channelSessionChannels.get(value);\n      if (mapped) return mapped;\n      // 统一 UUID 不含渠道信息，映射未到达前只能返回空；旧语义 ID 仍可从字符串反解。\n      if (!value.startsWith(\"im:\")) return undefined;\n      const rest = value.slice(3);\n      const split = rest.indexOf(\":\");\n      const instance = split > 0 ? rest.slice(0, split) : rest;\n      const platform = instance.split(\"_\", 1)[0];\n      return platform || undefined;\n    }\n",
+    from: "    let channelSessionAccounts = new Map();\n    let channelAccountMeta = new Map();",
+    to: "    let channelSessionAccounts = new Map();\n    let channelAccountMeta = new Map();\n    let channelSessionStates = new Map();",
+  },
+  {
+    what: "侧栏会话图标：声明 states 局部",
+    required: true,
+    from: "      const accounts = new Map();\n      const meta = new Map();\n      for (const group of groups || []) {",
+    to: "      const accounts = new Map();\n      const meta = new Map();\n      const states = new Map();\n      for (const group of groups || []) {",
+  },
+  {
+    what: "侧栏会话图标：记录三态字段",
+    required: true,
+    from: "          channels.set(id, platform);\n          accounts.set(id, accountId);",
+    to: "          channels.set(id, platform);\n          accounts.set(id, accountId);\n          states.set(id, { listening: session.listening === true, responding: session.responding === true, notify: session.notify === true });",
+  },
+  {
+    what: "侧栏会话图标：比较与写入 states",
+    required: true,
+    from: "      if (!changed) {\n        for (const [id, account] of accounts) {\n          if (channelSessionAccounts.get(id) !== account) { changed = true; break; }\n        }\n      }\n      if (!changed) {\n        if (meta.size !== channelAccountMeta.size) {",
+    to: "      if (!changed) {\n        for (const [id, account] of accounts) {\n          if (channelSessionAccounts.get(id) !== account) { changed = true; break; }\n        }\n      }\n      if (!changed) {\n        for (const [id, state] of states) {\n          const prev = channelSessionStates.get(id);\n          if (!prev || prev.listening !== state.listening || prev.responding !== state.responding || prev.notify !== state.notify) { changed = true; break; }\n        }\n      }\n      if (!changed) {\n        if (meta.size !== channelAccountMeta.size) {",
+  },
+  {
+    what: "侧栏会话图标：changed 时同步 states",
+    required: true,
+    from: "        channelSessionAccounts = accounts;\n        channelAccountMeta = meta;\n        channelMembershipRevision += 1;",
+    to: "        channelSessionAccounts = accounts;\n        channelAccountMeta = meta;\n        channelSessionStates = states;\n        channelMembershipRevision += 1;",
   },
   {
     what: '侧栏会话图标：读取会话状态与三态映射',

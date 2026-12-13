@@ -14,12 +14,12 @@ import { API_BASE, PACKAGE_NAME } from '../lib/identity.js'
 const readJson = (relative) => JSON.parse(readFileSync(new URL(`../${relative}`, import.meta.url), 'utf8'))
 const exists = (path) => import('node:fs/promises').then(fs => fs.access(path).then(() => true, () => false))
 
-test('构建与测试用的宿主版本就是 0.2.1-rc.3 这一代', () => {
+test('构建与测试用的宿主版本就是 0.3.0-rc.1 这一代', () => {
   const pkg = readJson('package.json')
   const installed = readJson('node_modules/@deepseek-ai/dsh-agent/package.json').version
   assert.equal(installed, pkg.devDependencies['@deepseek-ai/dsh-agent'], 'devDependencies 必须钉住被测宿主版本')
-  assert.match(installed, /^0\.2\./, `当前适配 0.2.x；换到 0.3 时需同步 engines.dsh 与 peerDependencies`)
-  assert.match(pkg.engines.dsh, /<0\.3\.0-0/, 'engines 上界要与被测宿主对齐')
+  assert.match(installed, /^0\.3\./, `当前适配 0.3.x；换到 0.4 时需同步 engines.dsh 与 peerDependencies`)
+  assert.match(pkg.engines.dsh, /<0\.4\.0-0/, 'engines 上界要与被测宿主对齐')
 })
 
 test('插件身份是 fork 自己的，不会被上游覆盖', () => {

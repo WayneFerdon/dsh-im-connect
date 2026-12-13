@@ -1,6 +1,8 @@
 export type HistoryEvent = { type?: string; seq?: number; surfaceOp?: unknown; data?: any }
 export type HistorySession = {
   id?: string
+  /** `subagent` 表示这是子 Agent 的会话；决定它是否参与「子 Agent 监听」开关。 */
+  origin?: string
   events?: readonly HistoryEvent[]
   snapshotEvents?: () => readonly HistoryEvent[]
 }
@@ -10,6 +12,10 @@ export type HistoryHost = { get?(name: string): unknown }
  * 官方 Session 没有公开 events，同步活日志是 snapshotEvents。
  * events 只服务夹具和非官方对象；空数组继续往下看，避免把“还没写上”当成没有历史。
  */
+export function hasSessionHistoryCapability(session?: HistorySession): boolean {
+  return typeof session?.snapshotEvents === 'function' || Array.isArray(session?.events)
+}
+
 export function readLiveSessionHistory(session?: HistorySession): readonly HistoryEvent[] | undefined {
   if (Array.isArray(session?.events) && session.events.length > 0) return session.events
   if (typeof session?.snapshotEvents === 'function') {

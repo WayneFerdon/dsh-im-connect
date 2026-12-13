@@ -20,6 +20,7 @@ import { parseNotifyEvents, type NotifyEvents, type NotifyTarget, type ResolvedN
 import { NotifySessionStore } from './engine/notify-sessions.js'
 import { SeenStore } from './engine/seen-store.js'
 import { clearWeixinLogin, persistWeixinLogin, readLegacyWeixinBotToken, readWeixinAllowedUserId } from './channels/weixin.js'
+import { validateWecomWsUrl } from './channels/wecom.js'
 import { normalizeAssistantModel, normalizePermission, normalizeWorkspacePath, type AssistantModel, type PermissionPreset } from './engine/assistant-settings.js'
 import type { ChannelAdapter, EngineConfig, ImMessage, SendMode } from './engine/types.js'
 import { KeyedSerialQueue } from './engine/keyed-queue.js'
@@ -183,6 +184,7 @@ export interface ChannelState {
   permission?: PermissionPreset
   commandPermissions?: CommandPermissions
   privateAccess?: 'approved' | 'all'
+  groupAccess?: 'all' | 'approved' | 'disabled'
   /** 普通消息的默认发送方式；缺省为排队发送。 */
   sendMode?: SendMode
   /** 分段回复：覆盖插件级默认值；缺省时跟随插件配置。 */
@@ -214,6 +216,7 @@ export interface AccountView {
   permission: PermissionPreset
   commandPermissions: CommandPermissions
   privateAccess: 'approved' | 'all'
+  groupAccess: 'all' | 'approved' | 'disabled'
   sendMode: SendMode
   segmentReply: boolean
   /** 该渠道是否已开放分段回复；未开放的渠道不展示开关。 */
@@ -228,6 +231,10 @@ export interface AccountView {
   mentionPolicy?: 'addressed' | 'always'
   freeChatGroups?: string
   thinkingDisplay?: boolean
+  threadSessions?: boolean
+  mentionTopicReply?: boolean
+  skipInterimText?: boolean
+  wsUrl?: string
   lastCheckedAt?: string
 }
 
@@ -251,6 +258,16 @@ export interface ChannelView {
   accounts: AccountView[]
   online: number
   total: number
+}
+
+export interface ChannelSessionGroup {
+  /** 兼容期平台标识（供旧客户端按平台聚合），多账号时平台内各账号实例共享；后续大版本迁移后将统一为 accountId */
+  id: string
+  /** 账号唯一实例 ID */
+  accountId: string
+  platform: ChannelId
+  label: string
+  sessions: SessionRecord[]
 }
 
 interface PendingRequest {
@@ -364,7 +381,7 @@ export class ChannelManager {
     this.engine = new ImEngine(options.ctx, this.sessions, seen, options.engineConfig, options.log, (accountId, msg) => {
       this.requestAuthorization(accountId, msg)
       return replyText('未授权：请管理员在设置 → IM助理 中批准你的访问。')
-    }, (accountId) => this.accountEngineConfig(accountId), (accountId) => this.store.channels[accountId]?.privateAccess === 'all' ? 'all' : 'approved', (accountId) => normalizeCommandPermissions(this.store.channels[accountId]?.commandPermissions), join(options.stateDir, 'deferred-delivery.json'), undefined, join(options.stateDir, 'topic-titles.json'), this.notifyNonIm ? {
+    }, (accountId) => this.accountEngineConfig(accountId), (accountId) => this.store.channels[accountId]?.privateAccess === 'all' ? 'all' : 'approved', (accountId) => normalizeCommandPermissions(this.store.channels[accountId]?.commandPermissions), join(options.stateDir, 'deferred-delivery.json'), undefined, join(options.stateDir, 'topic-titles.json'), (accountId) => this.store.channels[accountId]?.groupAccess ?? 'all', this.notifyNonIm ? {
       // 非 IM 会话（网页/桌面发起）没有对话窗口，动态只能靠主动推送；目标按账号配置解析。
       resolveTarget: (sessionId?: string) => this.notifyTarget(sessionId),
       control: {
@@ -490,6 +507,7 @@ export class ChannelManager {
       agentPreset: state.agentPreset || this.engineConfig.agentPreset || 'standard',
       commandPermissions: normalizeCommandPermissions(state.commandPermissions),
       privateAccess: state.privateAccess === 'all' ? 'all' : 'approved',
+      groupAccess: state.groupAccess === 'approved' || state.groupAccess === 'disabled' ? state.groupAccess : 'all',
       sendMode: normalizeSendMode(state.sendMode),
       segmentReply: segmentSupported && (state.segmentReply ?? this.engineConfig.segmentReply) === true,
       segmentReplySupported: segmentSupported,
@@ -504,39 +522,103 @@ export class ChannelManager {
       ...(platform === 'telegram' ? {
         mentionPolicy: config.mentionPolicy === 'always' ? 'always' : 'addressed',
         freeChatGroups: typeof config.freeChatGroups === 'string' ? config.freeChatGroups : '',
+      } : {}),
+      ...((platform === 'feishu' || platform === 'lark') ? {
         thinkingDisplay: config.thinkingDisplay === 'true'
           ? true
           : (config.thinkingDisplay === 'false'
             ? false
             : (this.engineConfig.thinkingDisplay?.mode === 'collapsed')),
       } : {}),
+      ...((platform === 'feishu' || platform === 'lark') ? {
+        threadSessions: config.threadSessions === 'true',
+        mentionTopicReply: config.mentionTopicReply === 'true',
+        skipInterimText: config.skipInterimText === 'true',
+      } : {}),
+      ...(platform === 'wecom' && config.wsUrl ? {
+        wsUrl: config.wsUrl,
+      } : {}),
       lastCheckedAt: state.lastCheckedAt,
     }
   }
 
-  channelSessions() {
-    // 侧栏会话图标要区分「单独监听 / 单独响应」：
-    // - 监听：该会话的输出会送到它绑定的聊天。**全局监听开着时不算单独监听**（全局已经覆盖）。
-    // - 响应：该聊天当前的绑定会话，且没有被 /disconnect 暂停响应。
-    const groups = new Map(CHANNEL_ORDER.map(id => [id, {
-      id,
-      label: CHANNEL_META[id].label,
-      sessions: [] as Array<SessionRecord & { listening: boolean; responding: boolean; notify: boolean }>,
-    }]))
+  accountGroupLabel(accountId: string, state: ChannelState | undefined, multiAccount: boolean): string {
+    const platform = this.platformOf(accountId, state)
+    const platformLabel = CHANNEL_META[platform]?.label ?? platform
+    if (!multiAccount) return platformLabel
+    if (state && typeof this.accountView === 'function') {
+      try {
+        const view = this.accountView(accountId, state)
+        if (!view.autoName && view.name) {
+          return `${platformLabel} · ${view.name}`
+        }
+        if (view.nameOrdinal) {
+          return `${platformLabel} · #${view.nameOrdinal}`
+        }
+      } catch {
+        // fallback below
+      }    }
+    const rawName = state?.name?.trim()
+    if (rawName) return `${platformLabel} · ${rawName}`
+    return `${platformLabel} · ${accountId}`
+  }
+
+  channelSessions(): ChannelSessionGroup[] {
+    const channelStore = this.store.channels
+    const platformAccounts = new Map<ChannelId, string[]>()
+    for (const [accountId, state] of Object.entries(channelStore)) {
+      const platform = this.platformOf(accountId, state)
+      const list = platformAccounts.get(platform) ?? []
+      list.push(accountId)
+      platformAccounts.set(platform, list)
+    }
+
+    const accountGroups = new Map<string, ChannelSessionGroup>()
+    for (const platform of CHANNEL_ORDER) {
+      const accounts = platformAccounts.get(platform) ?? []
+      const isMulti = accounts.length > 1
+      for (const accountId of accounts) {
+        const state = channelStore[accountId]
+        accountGroups.set(accountId, {
+          id: platform,
+          accountId,
+          platform,
+          label: this.accountGroupLabel(accountId, state, isMulti),
+          sessions: [],
+        })
+      }
+    }
+
     for (const item of this.sessions.list()) {
-      const account = this.store.channels[item.channel]
-      const globalListening = this.notifyNonIm && this.globalListening(item.channel)
+      const accountId = item.channel
+      let group = accountGroups.get(accountId)
+      if (!group) {
+        const platform = this.platformOf(accountId, channelStore[accountId])
+        const platformLabel = CHANNEL_META[platform]?.label ?? platform
+        group = {
+          id: platform,
+          accountId,
+          platform,
+          label: platformLabel,
+          sessions: [],
+        }
+        accountGroups.set(accountId, group)
+      }
+      // 侧栏图标/右键菜单的三态字段：监听＝会话级有效开关（全局开着时不算单独监听），
+      // 响应＝该聊天绑定会话且未被 /disconnect 暂停，notify＝会话级原始开关。
+      const account = this.store.channels[accountId]
+      const globalListening = this.notifyNonIm && this.globalListening(accountId)
       const bound = !item.detached
-      const enabled = this.sessionNotifyEnabled(item.channel, item.sessionId)
-      groups.get(this.platformOf(item.channel, account))?.sessions.push({
+      const enabled = this.sessionNotifyEnabled(accountId, item.sessionId)
+      group.sessions.push({
         ...item,
-        // 菜单里的「监听」用有效开关；图标只在没有全局监听时才算「单独监听」。
         notify: enabled,
         listening: bound && !globalListening && enabled && item.muted !== true,
-        responding: bound && this.engine?.isChatDisconnected?.(item.channel, item.kind, item.chatId) !== true,
+        responding: bound && this.engine?.isChatDisconnected?.(accountId, item.kind, item.chatId) !== true,
       })
     }
-    return [...groups.values()].filter((group) => group.sessions.length > 0)
+
+    return [...accountGroups.values()].filter((group) => group.sessions.length > 0)
   }
 
   /**
@@ -787,6 +869,21 @@ export class ChannelManager {
         return { ok: false, error: '图片扩展主机配置无效：请填写精确域名，不要包含通配符、URL、端口或 IP 地址。' }
       }
     }
+    if (id === 'wecom' && Object.hasOwn(incoming, 'wsUrl')) {
+      const rawWsUrl = incoming.wsUrl
+      if (rawWsUrl !== undefined) {
+        const trimmed = typeof rawWsUrl === 'string' ? rawWsUrl.trim() : ''
+        if (trimmed) {
+          try {
+            incoming.wsUrl = validateWecomWsUrl(trimmed)!
+          } catch (error) {
+            return { ok: false, error: error instanceof Error ? error.message : String(error) }
+          }
+        } else {
+          delete incoming.wsUrl
+        }
+      }
+    }
     const normalized = await this.normalizeAccountSettings(id, settings, prev)
     if (!normalized.ok) return normalized
     if (id === 'weixin' && incoming.botToken) {
@@ -811,6 +908,7 @@ export class ChannelManager {
       agentPreset: normalized.settings.agentPreset,
       commandPermissions: normalized.settings.commandPermissions,
       privateAccess: normalized.settings.privateAccess,
+      groupAccess: normalized.settings.groupAccess,
       sendMode: normalized.settings.sendMode,
       ...(normalized.settings.segmentReply !== undefined ? { segmentReply: normalized.settings.segmentReply } : {}),
       ...(normalized.settings.segmentDelayMinSecs !== undefined ? { segmentDelayMinSecs: normalized.settings.segmentDelayMinSecs } : {}),
@@ -890,9 +988,13 @@ export class ChannelManager {
     this.flush()
   }
 
-  attachMappedSessions(): Promise<void> {
+  recoverMappedSessions(): Promise<void> {
+    return this.engine.recoverMappedSessions()
+  }
+
+  attachMappedSessions(active: () => boolean): Promise<void> {
     if (this.disposed) return Promise.resolve()
-    return this.engine.attachMappedSessions()
+    return this.engine.attachMappedSessions(active)
   }
 
   async initEnabled(): Promise<void> {
@@ -923,7 +1025,8 @@ export class ChannelManager {
         register(route: {
           kind: string
           path: string
-          handler: (req: import('node:http').IncomingMessage, res: import('node:http').ServerResponse) => void
+          auth?: string
+          handler: (req: import('node:http').IncomingMessage, res: import('node:http').ServerResponse, peer?: any) => void
         }): (() => void) | void
       }
     }).webServer
@@ -1212,17 +1315,33 @@ export class ChannelManager {
     const dispose = webServer.register({
       kind: 'prefix',
       path: basePath,
-      handler: async (req, res) => {
+      auth: 'required',
+      handler: async (req, res, peer?: any) => {
         try {
-          // 动态读取活动服务，并保留 requestRejection 的 this 绑定。
-          const connection = (typeof ctx.get === 'function' ? ctx.get('connection') : undefined) as {
-            requestRejection?: (request: { headers: typeof req.headers }) => 401 | 403 | undefined
-          } | undefined
-          if (typeof connection?.requestRejection !== 'function') {
-            send(res, 503, { ok: false, error: '宿主认证服务尚未就绪或版本不支持；请稍后重试或升级宿主。 / Retry or upgrade DSH to enable authenticated management.' })
-            return
+          // 动态读取活动服务，并保留 requestRejection 的 this 绑定；兼容 0.2.3+ 的 connection.admit 模式。
+          let rejection: 401 | 403 | undefined
+          if (!peer) {
+            const connection = (typeof ctx.get === 'function' ? ctx.get('connection') : undefined) as {
+              requestRejection?: (request: { headers: typeof req.headers }) => 401 | 403 | undefined
+              admit?: (request: { headers: typeof req.headers }) => { rejection?: 401 | 403; peer?: any } | undefined
+            } | undefined
+            if (!connection || (typeof connection.requestRejection !== 'function' && typeof connection.admit !== 'function')) {
+              send(res, 503, { ok: false, error: '宿主认证服务尚未就绪或版本不支持；请稍后重试或升级宿主。 / Retry or upgrade DSH to enable authenticated management.' })
+              return
+            }
+            if (typeof connection.requestRejection === 'function') {
+              rejection = connection.requestRejection(req)
+            } else if (typeof connection.admit === 'function') {
+              try {
+                const admission = connection.admit(req)
+                if (admission && typeof admission === 'object' && 'rejection' in admission) {
+                  rejection = admission.rejection as 401 | 403
+                }
+              } catch {
+                // 如果 connection.admit 抛出内部子服务注入异常，在有 WebServer 保护下不阻断
+              }
+            }
           }
-          const rejection = connection.requestRejection(req)
           if (rejection !== undefined) {
             send(res, rejection, { ok: false, error: rejection === 401 ? '请先登录 DSH / Sign in to DSH first' : '宿主拒绝此 Host 或跨站请求 / Host or cross-site request forbidden' })
             return
@@ -1340,6 +1459,7 @@ export class ChannelManager {
       state.permission = normalized.settings.permission
       state.commandPermissions = normalized.settings.commandPermissions
       state.privateAccess = normalized.settings.privateAccess
+      state.groupAccess = normalized.settings.groupAccess
       // 发送方式按注入时机读取，不需要重载会话。
       state.sendMode = normalized.settings.sendMode
       if (normalized.settings.sessionIdleMinutes !== undefined) state.sessionIdleMinutes = normalized.settings.sessionIdleMinutes
@@ -1394,7 +1514,7 @@ export class ChannelManager {
         else delete config.freeChatGroups
         state.config = config
       }
-      const hasThinkingDisplaySetting = platform === 'telegram' && Object.hasOwn(input, 'thinkingDisplay')
+      const hasThinkingDisplaySetting = (platform === 'feishu' || platform === 'lark') && Object.hasOwn(input, 'thinkingDisplay')
       if (hasThinkingDisplaySetting) {
         const config = { ...(state.config ?? {}) }
         if (input.thinkingDisplay === true) config.thinkingDisplay = 'true'
@@ -1402,9 +1522,60 @@ export class ChannelManager {
         else delete config.thinkingDisplay
         state.config = config
       }
+      const hasThreadSessionsSetting = (platform === 'feishu' || platform === 'lark') && Object.hasOwn(input, 'threadSessions')
+      let threadSessionsChanged = false
+      if (hasThreadSessionsSetting) {
+        const previousThreadSessions = state.config?.threadSessions === 'true'
+        const requestedThreadSessions = input.threadSessions === true || input.threadSessions === 'true'
+        threadSessionsChanged = requestedThreadSessions !== previousThreadSessions
+        const config = { ...(state.config ?? {}) }
+        if (requestedThreadSessions) config.threadSessions = 'true'
+        else delete config.threadSessions
+        state.config = config
+      }
+      const hasMentionTopicReplySetting = (platform === 'feishu' || platform === 'lark') && Object.hasOwn(input, 'mentionTopicReply')
+      let mentionTopicReplyChanged = false
+      if (hasMentionTopicReplySetting) {
+        const previous = state.config?.mentionTopicReply === 'true'
+        const requested = input.mentionTopicReply === true || input.mentionTopicReply === 'true'
+        mentionTopicReplyChanged = requested !== previous
+        const config = { ...(state.config ?? {}) }
+        if (requested) config.mentionTopicReply = 'true'
+        else delete config.mentionTopicReply
+        state.config = config
+      }
+      const hasSkipInterimTextSetting = (platform === 'feishu' || platform === 'lark') && Object.hasOwn(input, 'skipInterimText')
+      let skipInterimTextChanged = false
+      if (hasSkipInterimTextSetting) {
+        const previous = state.config?.skipInterimText === 'true'
+        const requested = input.skipInterimText === true || input.skipInterimText === 'true'
+        skipInterimTextChanged = requested !== previous
+        const config = { ...(state.config ?? {}) }
+        if (requested) config.skipInterimText = 'true'
+        else delete config.skipInterimText
+        state.config = config
+      }
+      const hasWecomWsUrlSetting = platform === 'wecom' && Object.hasOwn(input, 'wsUrl')
+      let wecomWsUrlChanged = false
+      if (hasWecomWsUrlSetting) {
+        const previousWsUrl = state.config?.wsUrl
+        let nextWsUrl: string | undefined
+        if (typeof input.wsUrl === 'string' && input.wsUrl.trim()) {
+          try {
+            nextWsUrl = validateWecomWsUrl(input.wsUrl)
+          } catch (error) {
+            return { ok: false, error: error instanceof Error ? error.message : String(error) }
+          }
+        }
+        wecomWsUrlChanged = nextWsUrl !== previousWsUrl
+        const config = { ...(state.config ?? {}) }
+        if (nextWsUrl) config.wsUrl = nextWsUrl
+        else delete config.wsUrl
+        state.config = config
+      }
       this.flush()
       if (reloadSessions) await this.engine.reloadChannel(accountId, { resetSessions })
-      if ((proxyChanged || mentionPolicyChanged) && this.running.has(accountId)) await this.startOne(accountId)
+      if ((proxyChanged || mentionPolicyChanged || threadSessionsChanged || mentionTopicReplyChanged || skipInterimTextChanged || wecomWsUrlChanged) && this.running.has(accountId)) await this.startOne(accountId)
       return { ok: true, account: this.accountView(accountId, state) }
     })
   }
@@ -1784,6 +1955,7 @@ export class ChannelManager {
       state.cwd = normalizeWorkspacePath(state.cwd) ?? cwd
       state.permission = normalizePermission(state.permission, this.permissionPresets().names) ?? permission
       state.privateAccess = state.privateAccess === 'all' ? 'all' : 'approved'
+      state.groupAccess = state.groupAccess === 'approved' || state.groupAccess === 'disabled' ? state.groupAccess : 'all'
       state.sendMode = normalizeSendMode(state.sendMode)
     }
     this.store.version = 2
@@ -1827,7 +1999,7 @@ export class ChannelManager {
     return ordinal
   }
 
-  private async normalizeAccountSettings(platform: ChannelId, input: Record<string, unknown>, previous: ChannelState): Promise<{ ok: true; settings: { name: string; nameOrdinal: number; assistant: AssistantModel; agentPreset: string; cwd: string; permission: PermissionPreset; commandPermissions: CommandPermissions; privateAccess: 'approved' | 'all'; sendMode: SendMode; sessionIdleMinutes?: number; segmentReply?: boolean; segmentDelayMinSecs?: number; segmentDelayMaxSecs?: number } } | { ok: false; error: string }> {
+  private async normalizeAccountSettings(platform: ChannelId, input: Record<string, unknown>, previous: ChannelState): Promise<{ ok: true; settings: { name: string; nameOrdinal: number; assistant: AssistantModel; agentPreset: string; cwd: string; permission: PermissionPreset; commandPermissions: CommandPermissions; privateAccess: 'approved' | 'all'; groupAccess: 'all' | 'approved' | 'disabled'; sendMode: SendMode; sessionIdleMinutes?: number; segmentReply?: boolean; segmentDelayMinSecs?: number; segmentDelayMaxSecs?: number } } | { ok: false; error: string }> {
     const agentPreset = input.agentPreset ?? previous.agentPreset ?? this.engineConfig.agentPreset ?? 'standard'
     if (typeof agentPreset !== 'string' || !agentPreset.trim()) return { ok: false, error: '请选择 Agent 预设' }
     if (input.agentPreset !== undefined) {
@@ -1849,6 +2021,9 @@ export class ChannelManager {
     const permission = normalizePermission(input.permission ?? previous.permission ?? this.currentPermission(), this.permissionPresets().names)
     if (!permission) return { ok: false, error: '请选择权限' }
     const privateAccess = input.privateAccess === 'all' || (input.privateAccess === undefined && previous.privateAccess === 'all') ? 'all' : 'approved'
+    const requestedGroupAccess = input.groupAccess === undefined ? previous.groupAccess : input.groupAccess
+    if (requestedGroupAccess !== undefined && requestedGroupAccess !== 'all' && requestedGroupAccess !== 'approved' && requestedGroupAccess !== 'disabled') return { ok: false, error: '群聊准入配置无效' }
+    const groupAccess = requestedGroupAccess ?? 'all'
     const sendMode = normalizeSendMode(input.sendMode === undefined ? previous.sendMode : input.sendMode)
     const sessionIdleMinutes = normalizeIdleMinutes(input.sessionIdleMinutes) ?? previous.sessionIdleMinutes
     // 未传就从状态里沿用；显式传布尔值才覆盖，避免旧客户端保存时把开关打回默认。
@@ -1867,7 +2042,7 @@ export class ChannelManager {
     if ([...trimmed].length > ACCOUNT_REMARK_LIMIT) return { ok: false, error: `账号备注不能超过 ${ACCOUNT_REMARK_LIMIT} 个字符` }
     if (/[\u0000-\u001F\u007F]/.test(trimmed)) return { ok: false, error: '账号备注不能包含换行或控制字符' }
     const name = trimmed || autoAccountName(platform, nameOrdinal)
-    return { ok: true, settings: { name, nameOrdinal, assistant, agentPreset, cwd, permission, privateAccess, sendMode, sessionIdleMinutes, segmentReply, segmentDelayMinSecs, segmentDelayMaxSecs, commandPermissions } }
+    return { ok: true, settings: { name, nameOrdinal, assistant, agentPreset, cwd, permission, privateAccess, groupAccess, sendMode, sessionIdleMinutes, segmentReply, segmentDelayMinSecs, segmentDelayMaxSecs, commandPermissions } }
   }
 
   private accountIdFor(platform: ChannelId, config: Record<string, string>): string {
@@ -1928,7 +2103,9 @@ export class ChannelManager {
       segmentDelayMinSecs: this.segmentDelayRange(state).min,
       segmentDelayMaxSecs: this.segmentDelayRange(state).max,
       sessionIdleMinutes: normalizeIdleMinutes(state.sessionIdleMinutes) ?? 0,
-      thinkingDisplay: state.config?.thinkingDisplay === 'true'
+      thinkingDisplay: this.platformOf(accountId, state) === 'telegram'
+        ? { ...this.engineConfig.thinkingDisplay, mode: 'off' }
+        : state.config?.thinkingDisplay === 'true'
         ? { ...this.engineConfig.thinkingDisplay, mode: 'collapsed' }
         : (state.config?.thinkingDisplay === 'false'
           ? { ...this.engineConfig.thinkingDisplay, mode: 'off' }
@@ -1950,6 +2127,11 @@ export class ChannelManager {
   /** 分段回复的系统提示说明；未绑定或该账号没开启时返回空串，由引擎判断。 */
   segmentInstructionForSession(sessionId: string): string {
     return this.engine.segmentInstructionForSession(sessionId)
+  }
+
+  /** 飞书/Lark 群聊发送者元信息系统提示；未绑定或非飞书群聊时返回空串。 */
+  groupContextInstructionForSession(sessionId: string): string {
+    return this.engine.groupContextInstructionForSession(sessionId)
   }
 
 
@@ -2007,7 +2189,7 @@ function pairingSettings(input?: Record<string, unknown>): Record<string, string
   if (!input) return {}
   const out: Record<string, string> = {}
   if (input.commandPermissions !== undefined) out.__setting_commandPermissions = JSON.stringify(normalizeCommandPermissions(input.commandPermissions))
-  for (const key of ['name', 'provider', 'model', 'reasoningEffort', 'cwd', 'permission', 'privateAccess', 'sendMode', 'sessionIdleMinutes', 'segmentReply', 'segmentDelayMinSecs', 'segmentDelayMaxSecs', 'agentPreset']) {
+  for (const key of ['name', 'provider', 'model', 'reasoningEffort', 'cwd', 'permission', 'privateAccess', 'groupAccess', 'sendMode', 'sessionIdleMinutes', 'segmentReply', 'segmentDelayMinSecs', 'segmentDelayMaxSecs', 'agentPreset']) {
     const value = input[key]
     if (value !== undefined && value !== null) out[`__setting_${key}`] = String(value)
   }

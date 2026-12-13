@@ -228,7 +228,7 @@ test('网关把非 IM 会话的动态交给通知器，已绑定的会话不重�
   const engine = new ImEngine(
     ctx, store, new SeenStore(join(dir, 'seen.json')),
     { cwd: dir, provider: 'p', model: 'm', agentPreset: '', mergeTimeoutSecs: 1, permissionPreset: '' },
-    () => {}, undefined, undefined, undefined, undefined, undefined, [0], undefined,
+    () => {}, undefined, undefined, undefined, undefined, undefined, [0], undefined, undefined,
     { resolveTarget: () => ({ target: { channelId: 'qq_1', chatId: 'owner-1', kind: 'dm' }, channel: channel(sent) }), settleMs: 0 },
   )
   t.after(() => engine.dispose())
@@ -255,7 +255,7 @@ test('审批落在非 IM 会话时只推提醒，不接管宿主决定', async (
   const engine = new ImEngine(
     ctx, store, new SeenStore(join(dir, 'seen.json')),
     { cwd: dir, provider: 'p', model: 'm', agentPreset: '', mergeTimeoutSecs: 1, permissionPreset: '' },
-    () => {}, undefined, undefined, undefined, undefined, undefined, [0], undefined,
+    () => {}, undefined, undefined, undefined, undefined, undefined, [0], undefined, undefined,
     { resolveTarget: () => ({ target: { channelId: 'qq_1', chatId: 'owner-1', kind: 'dm' }, channel: channel(sent) }), settleMs: 0 },
   )
   t.after(() => engine.dispose())
@@ -284,7 +284,7 @@ test('/notify 展示目标与被监听范围，命令只改当前账号', async 
   const engine = new ImEngine(
     ctx, store, new SeenStore(join(dir, 'seen.json')),
     { cwd: dir, provider: 'p', model: 'm', agentPreset: '', mergeTimeoutSecs: 1, permissionPreset: '' },
-    () => {}, undefined, undefined, undefined, undefined, undefined, [0], undefined,
+    () => {}, undefined, undefined, undefined, undefined, undefined, [0], undefined, undefined,
     {
       resolveTarget: () => ({ target, channel: channel([]) }),
       control: {
@@ -354,7 +354,7 @@ test('/notify on|off：改当前正在响应的会话，没有会话时给出用
   const engine = new ImEngine(
     ctx, store, new SeenStore(join(dir, 'seen.json')),
     { cwd: dir, provider: 'p', model: 'm', agentPreset: '', mergeTimeoutSecs: 1, permissionPreset: '' },
-    () => {}, undefined, undefined, undefined, undefined, undefined, [0], undefined,
+    () => {}, undefined, undefined, undefined, undefined, undefined, [0], undefined, undefined,
     {
       resolveTarget: () => ({ target, channel: channel([]) }),
       control: {
@@ -403,7 +403,7 @@ test('/notify subagent：全局子 Agent 开关，只改当前账号配置', asy
   const engine = new ImEngine(
     ctx, store, new SeenStore(join(dir, 'seen.json')),
     { cwd: dir, provider: 'p', model: 'm', agentPreset: '', mergeTimeoutSecs: 1, permissionPreset: '' },
-    () => {}, undefined, undefined, undefined, undefined, undefined, [0], undefined,
+    () => {}, undefined, undefined, undefined, undefined, undefined, [0], undefined, undefined,
     {
       resolveTarget: () => ({ target, channel: channel([]) }),
       control: {
@@ -445,7 +445,7 @@ test('/notify 在渠道不支持时直接说明，不假装可配置', async (t)
   const engine = new ImEngine(
     ctx, store, new SeenStore(join(dir, 'seen.json')),
     { cwd: dir, provider: 'p', model: 'm', agentPreset: '', mergeTimeoutSecs: 1, permissionPreset: '' },
-    () => {}, undefined, undefined, undefined, undefined, undefined, [0], undefined,
+    () => {}, undefined, undefined, undefined, undefined, undefined, [0], undefined, undefined,
     { resolveTarget: () => undefined, control: { status: () => ({ supported: false, enabled: false }), set: () => ({ ok: true }) } },
   )
   t.after(() => engine.dispose())
@@ -767,7 +767,7 @@ test('非 IM 会话的审批：通知挂按钮，点一下就在 IM 里结算', 
   const engine = new ImEngine(
     ctx, store, new SeenStore(join(dir, 'seen.json')),
     { cwd: dir, provider: 'p', model: 'm', agentPreset: '', mergeTimeoutSecs: 1, permissionPreset: '' },
-    () => {}, undefined, undefined, undefined, undefined, undefined, [0], undefined,
+    () => {}, undefined, undefined, undefined, undefined, undefined, [0], undefined, undefined,
     { resolveTarget: () => ({ target: { channelId: 'qq_1', chatId: 'owner-1', kind: 'dm' }, channel: notifyChannel }), settleMs: 0 },
   )
   t.after(() => engine.dispose())
@@ -817,7 +817,7 @@ test('推送聊天另有绑定时，审批卡片仍按卡片登记的会话结�
   const engine = new ImEngine(
     ctx, store, new SeenStore(join(dir, 'seen.json')),
     { cwd: dir, provider: 'p', model: 'm', agentPreset: '', mergeTimeoutSecs: 1, permissionPreset: '' },
-    () => {}, undefined, undefined, undefined, undefined, undefined, [0], undefined,
+    () => {}, undefined, undefined, undefined, undefined, undefined, [0], undefined, undefined,
     { resolveTarget: () => ({ target: { channelId: 'qq_1', chatId: 'owner-1', kind: 'dm' }, channel: notifyChannel }), settleMs: 0 },
   )
   t.after(() => engine.dispose())
@@ -860,7 +860,7 @@ test('子 Agent 监听关着时，等待审批与提问也一并忽略；打开�
   const engine = new ImEngine(
     ctx, store, new SeenStore(join(dir, 'seen.json')),
     { cwd: dir, provider: 'p', model: 'm', agentPreset: '', mergeTimeoutSecs: 1, permissionPreset: '' },
-    () => {}, undefined, undefined, undefined, undefined, undefined, [0], undefined,
+    () => {}, undefined, undefined, undefined, undefined, undefined, [0], undefined, undefined,
     {
       resolveTarget: () => ({ target: { channelId: 'qq_1', chatId: 'owner-1', kind: 'dm' }, channel: notifyChannel }),
       settleMs: 0,
@@ -932,7 +932,7 @@ test('群聊推送目标不挂审批按钮：拿不到点击者，退回纯文�
   const engine = new ImEngine(
     ctx, store, new SeenStore(join(dir, 'seen.json')),
     { cwd: dir, provider: 'p', model: 'm', agentPreset: '', mergeTimeoutSecs: 1, permissionPreset: '' },
-    () => {}, undefined, undefined, undefined, undefined, undefined, [0], undefined,
+    () => {}, undefined, undefined, undefined, undefined, undefined, [0], undefined, undefined,
     { resolveTarget: () => ({ target: { channelId: 'qq_1', chatId: 'g:group-1', kind: 'group' }, channel: groupChannel }), settleMs: 0 },
   )
   t.after(() => engine.dispose())
@@ -1004,7 +1004,7 @@ test('显式 /notify 开启的已接入会话也推一份摘要，其余已接�
   const engine = new ImEngine(
     ctx, store, new SeenStore(join(dir, 'seen.json')),
     { cwd: dir, provider: 'p', model: 'm', agentPreset: '', mergeTimeoutSecs: 1, permissionPreset: '' },
-    () => {}, undefined, undefined, undefined, undefined, undefined, [0], undefined,
+    () => {}, undefined, undefined, undefined, undefined, undefined, [0], undefined, undefined,
     {
       resolveTarget: () => ({ target, channel: stub }),
       isExplicitlyWatched: (sessionId) => sessionId === 'session-watched',

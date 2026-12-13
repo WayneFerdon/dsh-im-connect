@@ -865,15 +865,12 @@ test('真实宿主 Controller 创建预设会话并在归属失败时保留新 I
   const { join } = await import('node:path')
   const { pathToFileURL } = await import('node:url')
   const { SessionCommandController } = await import(pathToFileURL(join(process.env.DSH_CHAT_CONTRACT_ROOT, 'lib/types/commands.js')).href)
-  const { ApiSessionAgentController } = await import(pathToFileURL(join(process.env.DSH_CHAT_CONTRACT_ROOT, 'lib/types/agent.js')).href)
-  const createsSession = typeof ApiSessionAgentController.prototype.createSession === 'function'
   for (const failAttach of [false, true]) {
     const f = presetFixture()
     const created = []
     const workspace = { id: 'w1', path: 'D:\\one', sessionIds: ['s1'], async attachSession(id) { if (failAttach) throw new Error('fixture attach failure'); created.push(['attach', id]) } }
     const registry = { get: id => id === 'w1' ? workspace : undefined, archivedSessionIds: ['archived'] }
-    // 0.2.1 委托 createSession 生成会话标识；0.2.0 仍使用 ensureSession。
-    const agents = createsSession ? {
+    const agents = {
       async createSession(request) {
         assert.deepEqual(Object.keys(request).sort(), ['agentPreset', 'cwd', 'reusable'])
         assert.equal(request.cwd, 'D:\\one')
@@ -886,16 +883,12 @@ test('真实宿主 Controller 创建预设会话并在归属失败时保留新 I
         created.push(['create', id, request])
         return { agent: { id, session: { id, preset: request.agentPreset } }, agentPreset: request.agentPreset }
       },
-    } : {
-      async ensureSession(id, cwd, existing, preset) { created.push(['ensure', id, cwd, existing, preset]); return { session: { id, preset } } },
-      presetForSession: session => session.preset ?? 'standard',
     }
     const controller = new SessionCommandController({ workspaceRegistry: registry }, agents, 'D:\\default')
     f.services.sessionController.create = request => controller.create(request)
     const text = await f.run('/preset id:42')
     const id = created[0][1]
-    assert.equal(created[0][0], createsSession ? 'create' : 'ensure')
-    if (!createsSession) assert.deepEqual(created[0].slice(2), ['D:\\one', false, '42'])
+    assert.equal(created[0][0], 'create')
     if (failAttach) {
       assert.match(text, /新会话已创建/)
       assert.ok(text.includes(`/session ${id}`))
@@ -1070,4 +1063,91 @@ test('/respond 切换响应用状态，/new 默认暂停', async () => {
   assert.match(opened, /已开启新会话（默认不响应、不监听）/)
   assert.match(opened, /\/respond on 恢复响应，\/notify on 开启监听/)
   assert.equal(f.router.disconnected, true)
+})
+
+test('0.2.3-alpha.4 modelController.catalog 与旧版 sessionController.modelCatalog 均兼容', async () => {
+  const catalog = {
+    default: { provider: 'p4', model: 'm4', reasoningEffort: 'high' },
+    groups: [{ id: 'p4', models: [{ id: 'm4', name: 'New Model', reasoning: { efforts: [{ id: 'high', name: '高' }] } }] }],
+  }
+  const f = fixture()
+  delete f.services.sessionController.modelCatalog
+  f.services.sessionController.follow = async function* () {
+    yield { records: [], projections: { values: {} } }
+  }
+  f.services.modelController = { catalog: async () => catalog }
+  assert.match(await f.run('/models'), /New Model/)
+  assert.match(await f.run('/model'), /p4\/m4/)
+  assert.match(await f.run('/reasoning'), /高/)
+  assert.match(await f.run('/menu models'), /选择模型 · 1\/1/)
+  assert.match(await f.run('/menu'), /操作菜单/)
+
+  const scope = new AbortController()
+  f.services.modelController = {
+    catalog: async () => {
+      scope.abort()
+      return catalog
+    },
+  }
+  await assert.rejects(f.runner.execute({ id: 'bot' }, { chatId: 'chat', userId: 'u', text: '/model p4/m4' }, scope.signal), { name: 'AbortError' })
+  assert.equal(f.calls.some((call) => call[0] === 'model'), false)
+
+  delete f.services.modelController
+  await assert.rejects(f.run('/models'), /不支持 modelCatalog/)
+})
+
+test('0.3.0-alpha.1 origin=rewind 普通子会话可在 /menu sessions、/sessions 与 /session 中选择，附属 origin 仍被排除', async () => {
+  const shown = []
+  const f = fixture({ channel: { sendChoices() {}, choiceLimits: { maxButtons: 6, maxTextLength: 500 } }, showChoices: async (_ch, _msg, text, choices) => { shown.push({ text, choices }); return '' } })
+  f.rows.splice(
+    0,
+    f.rows.length,
+    { sessionId: 's1', cwd: 'D:\\one', running: false },
+    { sessionId: 's-rewind', cwd: 'D:\\one', running: false, origin: 'rewind', projections: { values: { title: '回退后的对话' } } },
+    { sessionId: 's-subagent', cwd: 'D:\\one', running: false, origin: 'subagent', projections: { values: { title: '子代理' } } },
+    { sessionId: 's-side', cwd: 'D:\\one', running: false, origin: 'side', projections: { values: { title: '分支对话' } } },
+    { sessionId: 's-other', cwd: 'D:\\one', running: false, origin: 'background', projections: { values: { title: '后台任务' } } },
+  )
+  f.services.workspaceController.follow = async function* () {
+    yield { type: 'baseline', value: { items: [{ workspaceId: 'w1', path: 'D:\\one', sessionIds: ['s1', 's-rewind', 's-subagent', 's-side', 's-other'] }], archivedSessionIds: [] } }
+  }
+
+  await f.run('/menu sessions')
+  assert.deepEqual(shown[0].choices.map(c => c.value).filter(v => v.startsWith('/session ')), ['/session s-rewind'])
+
+  await f.run('/sessions')
+  assert.deepEqual(shown[1].choices.map(c => c.value).filter(v => v.startsWith('/session ')), ['/session s-rewind'])
+  assert.equal(shown[1].text, '选择会话 · 1/1')
+  assert.ok(shown[1].choices.some(c => /回退后的对话/.test(c.label)))
+
+  await assert.rejects(f.run('/session s-subagent'), /不是可接入的普通会话/)
+  await assert.rejects(f.run('/session s-side'), /不是可接入的普通会话/)
+  await assert.rejects(f.run('/session s-other'), /不是可接入的普通会话/)
+
+  await f.run('/session s-rewind')
+  assert.equal(f.calls.find(c => c[0] === 'bind')[4], 's-rewind')
+
+  const plain = fixture()
+  plain.rows.splice(0, plain.rows.length, ...f.rows)
+  const textList = await plain.run('/sessions')
+  assert.match(textList, /s-rewind/)
+  assert.doesNotMatch(textList, /s-subagent|s-side|s-other/)
+})
+
+test('/steer 在已归档的当前会话上不提交补充指令，改为可操作提示', async () => {
+  const f = fixture()
+  f.services.workspaceRegistry = { archivedSessionIds: ['s1'] }
+  const text = await f.run('/steer 只改登录页')
+  assert.match(text, /归档|回退/)
+  assert.match(text, /\/sessions/)
+  assert.match(text, /\/new/)
+  assert.equal(f.calls.some(call => call[0] === 'prompt'), false, '归档会话上不得再向宿主提交 steer 提示')
+})
+
+test('/steer 在未归档会话上保持原有提交行为', async () => {
+  const f = fixture()
+  f.services.workspaceRegistry = { archivedSessionIds: ['another-session'] }
+  const text = await f.run('/steer 只改登录页')
+  assert.match(text, /补充指令已提交/)
+  assert.equal(f.calls.filter(call => call[0] === 'prompt').length, 1)
 })

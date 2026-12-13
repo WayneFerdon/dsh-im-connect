@@ -1,5 +1,224 @@
 # Changelog
 
+## [1.0.62] - 2026-12-13
+
+### DeepSeek Harness 0.3 Compatibility
+
+- **Verification baseline moved to `0.3.0-rc.1`**: channels, sidebar tabs, IM Assistant settings and the `/models`, `/model` and `/reasoning` commands are now developed and verified against the newest `0.3.0` release candidate. Every host from `0.2.2-rc.1` upward keeps working exactly as before.
+- **Support matrix trimmed to milestone hosts**: compatibility is verified on `0.2.2-rc.1`, `0.2.2-rc.5`, `0.2.3-alpha.4` and `0.3.0-rc.1`; the intermediate alpha releases in between are no longer verified separately.
+
+## [1.0.61] - 2026-12-12
+
+### DeepSeek Harness 0.3 Compatibility
+
+- **Supports DeepSeek Harness 0.3 hosts**: The plugin now runs on the `0.3` generation (verified on `0.3.0-alpha.1`) while keeping full support for `0.2.2-rc.1` through `0.2.3-alpha.4`, so channels, sidebar tabs, IM Assistant settings, `/models`, `/model` and `/reasoning` keep working after the host upgrade. The supported range is now `>=0.2.2-rc.1 <0.4.0-0`, and the `0.4.0` generation is still rejected by the version gate.
+- **Rewound sessions can be continued from IM**: When you retract a message in Chat and DeepSeek Harness continues in the new rewound conversation, that conversation is now listed and selectable with `/sessions` (or `/menu sessions`), and `/session <id>` attaches to it like any other conversation. Subagent and side conversations stay out of the list as before.
+- **Archived or replaced sessions answer instead of staying silent**: If the conversation bound to a chat was archived on the web, or was replaced by a rewind, ordinary messages and `/steer` no longer submit into a dead end and wait forever. The bot now replies right away with what happened and how to continue — pick another conversation with `/sessions`, start fresh with `/new`, or restore the session on the web.
+- **Only real conversations appear in the IM task list**: Background and side conversations created by newer hosts are filtered out of the task picker, so the list matches what you see in the Chat sidebar.
+
+## [1.0.60] - 2026-12-09
+
+### Approval Prompt Readability & Action Preservation (#111)
+
+- **Localized approval reasons placed first (#111)**: Tool approval prompts across IM channels now display the localized permission explanation matching your current language preference right below the title, before the tool name and arguments, so you can immediately see why an operation requires confirmation instead of reading raw English audit text at the bottom.
+- **Concise, readable argument summaries with buttons preserved (#111)**: Replaced raw escaped JSON argument dumps with clean key-value previews (removing Windows path double-backslash escaping) that prioritize key details such as commands, file paths, URLs, and working directories. Multi-line commands keep their line structure and retain both the start and trailing commands when shortened, while oversized arguments are cleanly summarized with a total character count instead of dropping approve/reject buttons or hiding all parameters.
+
+## [1.0.59] - 2026-12-07
+
+### Compatibility & Stability
+
+- **DeepSeek Harness 0.2.3-alpha.4 Compatibility**: Adapted IM command model selection and channel icon rendering for DeepSeek Harness `0.2.3-alpha.4`, ensuring `/models`, `/model`, `/reasoning`, and channel sidebar icons work reliably on the latest host while preserving full compatibility with `0.2.2-rc.1`–`0.2.2-rc.5` and `0.2.3-alpha.3`.
+
+## [1.0.58] - 2026-11-29
+
+### Compatibility & Stability
+
+- **DeepSeek Harness 0.2.3-alpha.3 Compatibility**: Adapted plugin integration for DeepSeek Harness `0.2.3-alpha.3` while preserving full support for `0.2.2-rc.1` through `0.2.2-rc.5`, keeping channels, sidebar tabs, and IM Assistant settings working reliably across upgrades.
+- **Cleaner Task List Filtering**: Background and side conversations created in newer DeepSeek Harness releases are automatically excluded from the task list so only real top-level conversations appear.
+
+## [1.0.57] - 2026-11-25
+
+### WeChat Outbound Message Length Optimization (#110)
+
+- **Align outbound single-message character limit with official specification (#110)**: Increased WeChat single outbound message length limit from 1,200 to 4,000 characters to match official specifications. Structured long-form responses and reports now deliver as cohesive single messages, preventing fragmented reading experiences while conserving the precious conversation reply count quota in WeChat.
+
+## [1.0.56] - 2026-11-25
+
+### Feishu Group Chat Auto-Create Topic Thread on @Mention (#101)
+
+- **Auto-create topic thread on group @mention (#101)**: Introduced a new account setting "Auto-Create Topic on Group Mention". When enabled in standard Feishu group chats, @mentioning the bot in the main group stream automatically initiates a dedicated reply thread rooted at that message. Consecutive follow-up messages within the thread maintain continuous context without flooding the main channel.
+
+### Feishu "Deliver Final Reply Only" & Interim Narrative Filtering (#106, #107)
+
+- **Deliver final reply only account toggle (#106)**: Added a "Deliver Final Reply Only" setting for Feishu and Lark accounts to suppress intermediate transition messages (e.g. "Checking now...", "Reading configuration") emitted during tool interactions, keeping shared channels quiet until the final result is ready.
+- **Reliable substantive response and terminal conclusion delivery (#107)**: Enhanced interim filtering and substantive text detection to ensure meaningful responses containing data, files, structured lists, or concise conclusions (such as "Done.", "Service restarted") are delivered without loss, preventing substantive answers from being accidentally dropped.
+
+## [1.0.55] - 2026-11-25
+
+### DeepSeek Harness 0.2.3 Sidebar Channels Panel Compatibility (#100)
+
+- **Fix blank and frozen sidebar Channels panel in DeepSeek Harness 0.2.3 (#100)**: Adapted client module integration to align with DeepSeek Harness 0.2.3 host architectures, ensuring the sidebar "Channels" tab renders reliably with complete session lists and smooth responsiveness in 0.2.3 desktop environments.
+
+### Feishu Group Chat Sender Identification & Clean Conversation Titles (#109)
+
+- **Accurate group sender and @mention identification (#109)**: Group chat messages in Feishu now provide sender names and @mentioned member information to the assistant, allowing agents to accurately recognize who is speaking within shared team groups.
+- **Clean group conversation titles**: Preserved pure group names and identifiers for group chat sessions in the sidebar, preventing individual sender names from overriding or contaminating group titles.
+- **Responsive delivery and continuous messaging acceleration**: Enhanced contact lookup handling during incoming group messages to ensure swift message delivery during network latency or timeouts, eliminating delays and processing consecutive messages from the same sender immediately.
+
+## [1.0.54] - 2026-11-24
+
+### DeepSeek Harness 0.2.3 Compatibility & Connection Reliability
+
+- **Full compatibility with DeepSeek Harness 0.2.3**: Optimized management service connectivity and authorization when running under the latest DeepSeek Harness host environments, ensuring uninterrupted communication and stable management endpoints.
+- **Immediate locale and UI preference updates**: Improved language preference synchronization to guarantee that interface text and settings modals reflect host language changes instantly without requiring a page reload.
+- **Extended host matrix support**: Validated host compatibility across versions up to 0.2.3-alpha.2 for consistent, reliable cross-version operation.
+
+## [1.0.53] - 2026-11-24
+
+### Account-Level Group Chat Access Policies (#96)
+
+- **Configurable group chat access policies (#96)**: Added a "Group chat access" setting for bot accounts, allowing administrators to choose between "All group members" (default), "Approved users only", and "Disabled". In "Approved users only" mode, only whitelisted users can trigger the bot by mentioning it, while unauthorized mentions are silently ignored to prevent unwanted task execution in shared enterprise groups.
+- **Seamless backward compatibility**: Existing accounts retain their current behavior ("All group members") by default without configuration changes.
+
+### Telegram Status Line Formatting & Markdown Escaping (#97, #98)
+
+- **Reliable Telegram status and tool progress messages (#97, #98)**: Escaped reserved Markdown formatting characters (including backslashes, underscores, asterisks, brackets, tildes, and backticks) in status line prefixes and tool execution notices, preventing Telegram Markdown parse errors and delivery failures.
+
+### Workspace Session Isolation & Startup Reliability (#88, #99)
+
+- **Clean workspace session creation (#88, #99)**: Further refined the workspace attachment mechanisms during startup to guarantee that clicking "New Session" in an ordinary workspace never inadvertently jumps into or reuses a blank IM channel draft.
+
+### Remove Collapsible Thinking Option for Telegram (#89, #90)
+
+- **Disable Telegram collapsible thinking (#89, #90)**: Removed the collapsible thinking display setting for Telegram accounts to provide a consistent and stable messaging experience. Existing account configurations set to collapsed automatically fall back to off, while standard answers and progress indicators remain unaffected.
+- **Clarified thinking display guidance for Feishu and Lark**: Refined account setting descriptions to accurately represent collapsible thought bubbles and card displays on supported platforms.
+
+## [1.0.52] - 2026-11-23
+
+### Prevent Native Workspace Session Creation from Reusing Channel Drafts (#88)
+
+- **Isolated workspace session creation (#88)**: Fixed an issue where clicking "New Session" in an ordinary workspace inadvertently opened or reused a blank Telegram or IM channel session. Workspace session creation is now cleanly separated from channel sessions, preventing unexpected jumps into channel drafts.
+- **On-demand channel session attachment**: Unused blank channel drafts remain neatly in the sidebar Channels view without consuming workspace slots. Once the user sends the first message to start a conversation in a channel, the session seamlessly connects to the corresponding workspace, ensuring complete continuity.
+
+## [1.0.51] - 2026-11-23
+
+### Feishu Group Approval and Text Formatting Fidelity (#87)
+
+- **Reliable group tool approvals (#87)**: Fixed an issue where replying "@bot approve/agree/yes/deny" in Feishu group chats failed to decide pending tool approvals. Group replies mentioning the bot now trigger approval decisions properly, aligned with direct message interactions.
+- **Code indentation and layout fidelity**: Enhanced inbound message text normalization to strictly preserve code block indentation, multi-space alignments in SQL statements, paragraph breaks, and rich-text formatting without accidental flattening.
+
+## [1.0.50] - 2026-11-22
+
+### Delivery Reliability, Telegram Interaction & Model Error Diagnostics (#79, #81, #83, #85)
+
+- **Model error diagnostics in chat notifications (#85)**: When a model turn encounters an error (such as expired OAuth tokens, gateway disconnections, or network transport failures), the exact failure reason and diagnostic message are now cleanly appended to the failure notice, allowing operators to diagnose issues directly from the chat.
+- **Reliable task completion notices without duplicates (#79)**: Persists completion notices locally before submitting to Telegram. Pre-submit failures are safely retried, while post-submit timeouts or uncertain disconnections are marked unknown rather than blindly resent, preventing duplicate notice spam and lost notifications.
+- **Telegram question card reload recovery & native buttons (#81)**: Restores the authorized requester identity for active question turns after plugin reloads or restarts, ensuring questions continue to render Telegram native `inline_keyboard` buttons instead of falling back to plain text, while preserving private interaction options and unauthorized click protection.
+- **Telegram typing indicator rate-limit protection & renewal recovery (#83)**: Strictly honors server-provided 429 `retry_after` cooldowns across topics in the same base chat to avoid rate-limit escalations, and automatically coalesces renewal intervals missed during slow requests to keep typing and progress indicators active.
+- **Resilient offline multi-turn message recovery**: Accumulated and preserved all assistant reply segments within the same turn during offline or network disruption periods, ensuring complete and sequential recovery of all response parts upon reconnection.
+- **Oversized reply streaming & automatic cache cleanup**: Smoothly chunks and delivers responses exceeding 1MB without blocking delivery pipelines, and immediately releases cached text and slices from local storage once delivered to minimize disk footprint.
+
+## [1.0.49] - 2026-11-21
+
+### Sidebar Channel Sessions Grouped by Account Instance & Quick Settings (#78)
+
+- **Account-level session grouping**: When multiple accounts are configured for the same messaging platform, sidebar sessions are neatly organized into dedicated groups per account instance, preventing conversations across accounts from mixing together.
+- **Clear & intuitive group titles**: Displays a clean platform title (e.g., "WeChat", "WeCom") in single-account environments, and automatically appends account remarks or custom names (e.g., "WeChat · Support") in multi-account environments.
+- **Direct account settings via context menu**: Right-clicking any channel group heading now opens the settings and diagnostics panel for that specific account directly, making it faster to adjust credentials and remarks.
+- **Instant title refresh on remark change**: Updating an account's remark name immediately refreshes the sidebar group title in real time without requiring a reload or restart.
+- **Context menu presentation cleanup**: Fixed an issue where right-clicking a channel group could inadvertently leave the menu item labeled as "Rename", and eliminated extraneous blank space and divider lines at the bottom of the menu for a cleaner look.
+
+## [1.0.48] - 2026-11-20
+
+### WeCom Custom WebSocket URL for On-Premise Deployments (#76)
+
+- **Custom WebSocket URL support**: Added support for configuring a custom WebSocket URL (`ws://` or `wss://`) for WeCom (Work WeChat), enabling seamless connection to self-hosted gateway servers in on-premise environments.
+- **Graceful fallback to official default**: When left blank during credential setup or in account settings, WeCom automatically falls back to the official default address (`wss://openws.work.weixin.qq.com`).
+- **Dynamic configuration update & reconnection**: Existing WeCom accounts can inspect, modify, or clear the WebSocket URL at any time from the account settings panel, which automatically reconnects to apply changes upon saving.
+
+## [1.0.47] - 2026-11-20
+
+### Feishu & Lark Long Reasoning Display (#75)
+
+- **Complete streaming display for long reasoning chains**: Feishu and Lark native reasoning bubbles now support full streaming display for lengthy chains of thought with a generous 64K budget, eliminating premature truncation at 3,500 characters.
+- **Clear note for extremely long reasoning**: When reasoning output exceeds 65,536 characters, the initial 64K content is preserved cleanly with an informative truncation notice appended at the end.
+- **Card payload safety in message threads**: Collapsible reasoning cards in group threads and card fallbacks strictly enforce platform size constraints, ensuring stable presentation and preventing card delivery errors.
+
+## [1.0.46] - 2026-11-19
+
+### Host Compatibility Matrix & Stability
+
+- **DeepSeek Harness >=0.2.2-rc.1 support**: Upgraded host support matrix to DeepSeek Harness `>=0.2.2-rc.1 <0.3.0-0`, fully verified on official release candidates `0.2.2-rc.1` through `0.2.2-rc.5`.
+- **Legacy migration notice**: Host environments running earlier `0.2.0`–`0.2.1` releases will be rejected by the version gate; users on those versions should stay on plugin version `1.0.45`.
+- **Status & thinking progress display**: Improved the timeout handling for status progress feedback so that the final status banner duration aligns cleanly with the overall feedback budget, ensuring status notices remain visible without premature dismissal during long-running tasks.
+
+## [1.0.45] - 2026-11-18
+
+### Sidebar Tab Strip & Layout Stability
+
+- **Sidebar single-strip layout fix (#73)**: Resolved an issue where multiple stacked tab bars could occasionally appear in the sidebar under duplicate plugin initialization or repeated view re-entry, which compressed and truncated the workspace and session list. The sidebar now strictly maintains a single unified tab strip across all view transitions, ensuring uninterrupted visibility for workspace sessions.
+
+## [1.0.44] - 2026-11-17
+
+### Feishu & Lark Thread Session Settings Experience
+
+- **Standard dropdown picker & tooltip**: The "Thread session isolation" setting in Feishu and Lark account details has been upgraded to a standard select picker (with "Off" and "Isolated sessions" options), accompanied by a helpful tooltip explaining that threads maintain isolated conversation context when enabled and share group context when disabled.
+- **Full multilingual localization**: Added localized labels and explanation tooltips for thread session isolation across all 8 supported languages (German, English, Spanish, French, Japanese, Portuguese, Russian, and Simplified Chinese).
+- **Reliable account settings synchronization**: Refined account detail saving and configuration synchronization to ensure platform-specific options (such as thread session isolation and thinking process display) take effect reliably with smooth account reloading.
+
+## [1.0.43] - 2026-11-17
+
+### Feishu & Lark Thinking Process
+
+- **Native thinking process bubbles**: Added support for displaying model reasoning (Thinking Process) in Feishu and Lark. Direct messages and main group chats use official native thinking process bubbles that can be expanded to review the complete chain of thought.
+- **In-thread collapsible fallback**: In group message threads, reasoning automatically falls back to an expandable card panel (`collapsible_panel`), ensuring thought processes stay within the thread without leaking to the main lobby; smoothly falls back to cards if the tenant lacks native permissions.
+- **Long reasoning & complex emoji display**: Improved presentation for long reasoning steps and composite emojis (such as diverse family and skin-tone emoji sequences), preventing split characters, garbled text, or corrupted symbols when displaying lengthy thought processes.
+- **How to enable**: Navigate to Settings → IM Connect → Feishu/Lark account settings, and set "Thinking process display" to "Collapsed" (defaults to system preference).
+
+## [1.0.42] - 2026-11-17
+
+### Feishu Threads & Reply Experience
+
+- **Thread session isolation**: Added a "Thread session isolation" toggle in Feishu and Lark account settings. When enabled, group message threads maintain isolated conversation sessions and context bounded by each thread; disabled by default (shares group context).
+- **Accurate in-thread replies**: Improved reply routing for Feishu group messages and threads, ensuring responses stay strictly within the original thread and eliminating unintended fallbacks to the main lobby.
+- **Interactive cards & buttons**: Added parsing support for Feishu interactive card messages; button interactions within a thread retain full thread context, ensuring approvals and option choices resolve in place.
+
+### Delivery & Silent Protocol
+
+- **Silent reply protocol**: Added support for `NO_REPLY` (and `<<<NO_REPLY>>>`) silent markers. When the assistant determines no user-visible response is needed, it finishes the turn silently without sending fallback notice cards.
+
+## [1.0.41] - 2026-11-15
+
+### UI & Layout Fixes
+
+- The Task / Channel tab strip no longer scrolls out of view when the sidebar workspace list is scrolled: the sidebar shell now matches the scroll area exactly, so the tabs stay in place while the list scrolls beneath them.
+
+## [1.0.40] - 2026-11-14
+
+### Host Compatibility
+
+- Verified against the full DSH `0.2.2` line (`0.2.2-rc.1` through `0.2.2-rc.3`), including the uploaded-file receipt and session model-selection contracts that generation changed.
+
+## [1.0.39] - 2026-11-14
+
+### Host Compatibility
+
+- DSH host support now covers `0.2.2-rc.3`; the verified host list, development baseline and localized README badges follow the same version.
+
+## [1.0.38] - 2026-11-13
+
+### Settings UI Standardization
+
+- Unified settings header card: wrapped the header in an elevated card container for seamless visual consistency across settings.
+- Native button and icon styling: updated the issue feedback action to use the host's native pen icon and outline button primitive.
+
+## [1.0.37] - 2026-11-12
+
+### Compatibility & Dependencies
+
+- Verified full compatibility with DeepSeek Harness `0.2.2-rc.2`, covering `0.2.0-rc.1` through `0.2.2-rc.2` and subsequent `0.2.x` pre-releases.
+- Align development dependencies with official `0.2.2-rc.2` and Schemastery `3.19.0`, and update documentation compatibility lists and CI contract test coverage (`0.2.0-rc.1` through `0.2.1-rc.5`).
+
 ## [1.0.35] - 2026-11-10
 
 ### Telegram connection resilience, reaction reliability, and delivery safeguards

@@ -48,7 +48,7 @@ test('频道页默认按频道分组，并注入第四个分组选项', () => {
   assert.match(client, /CHANNEL_WORKSPACE_PREFIX = "dsh-im-channel:"/)
   assert.match(client, /function installChannelGroupOption\(/)
   assert.match(client, /setTimeout\(options\.onSelect, 0\)/)
-  assert.match(client, /function channelIconCss\(/)
+  assert.doesNotMatch(client, /function channelIconCss\(/)
   assert.match(client, /data:image\/svg\+xml/)
   assert.match(client, /rail\.byChannel/)
   assert.match(client, /data-mode="channel"/)
@@ -56,7 +56,7 @@ test('频道页默认按频道分组，并注入第四个分组选项', () => {
 })
 
 test('频道组合成工作区保留真实工作区和归档集合', () => {
-  const code = extractBlock(client, '    const CHANNEL_WORKSPACE_PREFIX = "dsh-im-channel:";', '    let channelIconCssValue', '频道合成工作区', [
+  const code = extractBlock(client, '    const CHANNEL_WORKSPACE_PREFIX = "dsh-im-channel:";', '    /** 把 React 元素渲染成可直接注入官方 DOM 的 HTML。 */', '频道合成工作区', [
     'function syntheticChannelWorkspaceState(',
     'function channelRealWorkspaceState(',
   ])
@@ -105,11 +105,17 @@ test('频道组合成工作区保留真实工作区和归档集合', () => {
   assert.deepEqual(real.items[0].sessionIds, ['a'])
   assert.equal(real.items[0].title, 'Real')
 
-  const filtered = api.channelMemberSessionState({
+  const sessionState = {
     ids: ['a', 'task', 'b'],
-    byId: { a: { id: 'a' }, task: { id: 'task' }, b: { id: 'b' } },
-  }, new Set(['a', 'b']))
+    byId: { a: { id: 'a', blank: true }, task: { id: 'task' }, b: { id: 'b', blank: true } },
+  }
+  const members = new Set(['a', 'b'])
+  const filtered = api.channelMemberSessionState(sessionState, members, new Set(['a']))
   assert.deepEqual(filtered.ids, ['a', 'b'])
+  assert.equal(filtered.byId.a.blank, false, '当前频道空白会话应当能从频道打开')
+  assert.equal(filtered.byId.b.blank, true, '历史空白会话仍按宿主规则隐藏')
+  assert.equal(sessionState.byId.a.blank, true, '不能污染宿主用于创建会话的快照')
+  assert.equal(api.channelMemberSessionState(sessionState, members, new Set()).byId.a.blank, true)
 })
 
 test('频道视图状态独立且不污染任务树', () => {
@@ -421,4 +427,77 @@ test('插入频道页签 render 注入的 openSession 在运行时将行点击�
   assert.equal(listedCalls.length, 2)
   assert.equal(listedCalls[1].id, 'host-session-789')
   assert.equal(listedCalls[1].hostOpen, hostOpen)
+})
+
+test('channelMarkup 在 React 19 (react-dom/client 提供 createRoot) 与旧版 ReactDOM 下都能渲染 HTML', () => {
+  const start = client.indexOf('    /** 把 React 元素渲染成可直接注入官方 DOM 的 HTML。 */')
+  const end = client.indexOf('    const channelLogoUrlCache = new Map();')
+  assert.ok(start > 0 && end > start)
+  const block = client.slice(start, end)
+  const runMarkup = ({ ReactDOM, ReactDOMClient }) => {
+    const fakeDoc = {
+      createElement() {
+        return { innerHTML: '' }
+      },
+    }
+    const fn = new Function('document', 'ReactDOM', 'ReactDOMClient', `${block}; return channelMarkup;`)
+    return fn(fakeDoc, ReactDOM, ReactDOMClient)('<svg />')
+  }
+
+  let unmounted = false
+  let react19FlushSyncCalls = 0
+  let react19Flushing = false
+  const react19Html = runMarkup({
+    ReactDOM: {
+      flushSync(cb) {
+        react19FlushSyncCalls += 1
+        react19Flushing = true
+        try {
+          cb()
+        } finally {
+          react19Flushing = false
+        }
+      },
+    },
+    ReactDOMClient: {
+      createRoot(host) {
+        return {
+          render(el) {
+            if (react19Flushing) host.innerHTML = String(el)
+          },
+          unmount() { unmounted = true },
+        }
+      },
+    },
+  })
+  assert.equal(react19FlushSyncCalls, 1)
+  assert.equal(react19Html, '<svg />')
+  assert.equal(unmounted, true)
+
+  let react18FlushSyncCalls = 0
+  let react18Flushing = false
+  const react18Html = runMarkup({
+    ReactDOM: {
+      flushSync(cb) {
+        react18FlushSyncCalls += 1
+        react18Flushing = true
+        try {
+          cb()
+        } finally {
+          react18Flushing = false
+        }
+      },
+      createRoot(host) {
+        return {
+          render(el) {
+            if (react18Flushing) host.innerHTML = String(el)
+          },
+          unmount() {},
+        }
+      },
+    },
+    ReactDOMClient: {},
+  })
+  assert.equal(react18FlushSyncCalls, 1)
+  assert.equal(react18Html, '<svg />')
 })

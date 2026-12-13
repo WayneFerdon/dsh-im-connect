@@ -32,6 +32,12 @@ export interface SessionRecord {
   /** 最近一次入站用户消息的时间戳（毫秒），用于空闲换会话；缺省表示从未记录。 */
   lastInboundAt?: number
   updatedAt: string
+  /** 侧栏图标/右键菜单用：会话级监听有效开关（客户端按 true 判定）。 */
+  listening?: boolean
+  /** 侧栏图标/右键菜单用：该聊天绑定会话且未被 /disconnect 暂停响应。 */
+  responding?: boolean
+  /** 侧栏右键「切换监听」用：会话级原始开关值。 */
+  notify?: boolean
 }
 
 export function sessionKeyOf(channel: ChannelInstanceId, kind: ChatKind, chatId: string): string {
@@ -78,12 +84,16 @@ export function isImOrigin(origin: string | undefined): boolean {
   return origin === IM_ORIGIN
 }
 
-/** 任务列表可见：排除 IM 与子 agent。 */
+/**
+ * 任务列表可见：排除 IM 与非普通顶层会话。
+ * 注意：`input.origin` 必须传入会话头原始 `origin` 字段（DSH 约定允许 `undefined | 'subagent' | 'side' | 'rewind'`，其中 `'rewind'` 为替代原会话的普通顶层会话），
+ * 不可传入前端 UI 分类标签（如 `'chat'` / `'root'`）。
+ */
 export function isTaskSession(input: { id?: string; origin?: string; blank?: boolean }): boolean {
   if (input.blank === true) return false
   if (isImOrigin(input.origin)) return false
   if (typeof input.id === 'string' && isImSessionId(input.id)) return false
-  if (input.origin === 'subagent') return false
+  if (input.origin !== undefined && input.origin !== '' && input.origin !== 'rewind') return false
   return true
 }
 

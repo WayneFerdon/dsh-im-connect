@@ -7,8 +7,9 @@ window.__ModuleLoader__.load({
     var module = { exports: {} };
     var exports = module.exports;
     const React = require("react");
-    const { useState, useEffect, useLayoutEffect, useCallback, useMemo, useRef, useSyncExternalStore } = React;
+    const { useState, useEffect, useCallback, useMemo, useRef, useSyncExternalStore } = React;
     const ReactDOM = require("react-dom");
+    const ReactDOMClient = typeof require === "function" ? (function () { try { return require("react-dom/client") || {}; } catch { return {}; } })() : {};
     const primitives = typeof require === "function" ? (function () { try { return require("@deepseek-ai/dsh-client-ui-primitives"); } catch { return {}; } })() : {};
     const PrimitiveButton = primitives.Button;
     const HostMenu = primitives.Menu;
@@ -43,7 +44,7 @@ window.__ModuleLoader__.load({
     const IconChevronDownOutline = pickHostIcon("IconChevronDownOutlineRegular");
     const IconChevronRightOutline = pickHostIcon("IconChevronRightOutlineRegular");
     const IconPlusOutline = pickHostIcon("IconPlusOutlineRegular");
-    const IconEditOutline = pickHostIcon("IconEditOutlineRegular");
+    const IconListPenOutline = pickHostIcon("IconListPenOutlineMedium", "IconListPenOutlineRegular", "IconListPenOutline", "IconEditOutlineRegular", "IconEditOutline");
     const IconLoadingOutline = pickHostIcon("IconLoadingOutlineRegular");
     function alertIcon(type) {
       if (type === "success") return h(IconCheckCircleOutline, { size: 14 });
@@ -428,8 +429,13 @@ window.__ModuleLoader__.load({
     function parseChannelSettingsRequest(value) {
       if (!value || typeof value !== "object") return undefined;
       const channelId = typeof value.channelId === "string" ? value.channelId.trim() : "";
-      if (!channelId) return undefined;
-      return { channelId, name: typeof value.name === "string" ? value.name : "" };
+      const accountId = typeof value.accountId === "string" ? value.accountId.trim() : "";
+      if (!channelId && !accountId) return undefined;
+      return {
+        channelId,
+        accountId: accountId || undefined,
+        name: typeof value.name === "string" ? value.name : "",
+      };
     }
     function writeChannelSettingsRequest(storage, request) {
       try { storage && storage.setItem(CHANNEL_SETTINGS_STORAGE_KEY, JSON.stringify(request)); } catch { /* ignore */ }
@@ -452,10 +458,20 @@ window.__ModuleLoader__.load({
     function resolveChannelSettingsTarget(request, channels) {
       const parsed = parseChannelSettingsRequest(request);
       if (!parsed || !Array.isArray(channels)) return undefined;
-      const channel = channels.find((item) => item && item.id === parsed.channelId);
+      if (parsed.accountId) {
+        for (const channel of channels) {
+          const account = (channel.accounts || []).find((a) => a && a.id === parsed.accountId);
+          if (account) return { channelId: channel.id, accountId: account.id };
+        }
+      }
+      const channel = channels.find((item) => item && (item.id === parsed.channelId || (item.accounts || []).some((a) => a && a.id === parsed.channelId)));
       if (!channel) return undefined;
       const accounts = channel.accounts || [];
-      return { channelId: channel.id, accountId: accounts.length === 1 ? accounts[0].id : undefined };
+      const matchedAccount = accounts.find((a) => a && (a.id === parsed.accountId || a.id === parsed.channelId));
+      return {
+        channelId: channel.id,
+        accountId: matchedAccount ? matchedAccount.id : (accounts.length === 1 ? accounts[0].id : undefined),
+      };
     }
     function pickSettingsSectionButton(buttons, labels) {
       const normalize = (value) => String(value || "").replace(/\s+/g, "").trim().toLowerCase();
@@ -599,6 +615,9 @@ window.__ModuleLoader__.load({
         "account.currentWorkspace": "当前工作区",
         "account.defaultName": "{channel}账号 {count}",
         "account.presetUnavailable": "预设不可用",
+        "account.groupAccess": "群聊准入",
+        "account.groupAll": "允许所有群成员",
+        "account.groupDisabled": "禁用群聊",
         "account.privateAccess": "私聊准入",
         "account.privateAll": "允许所有私聊用户",
         "account.privateApproved": "仅已批准用户",
@@ -609,6 +628,9 @@ window.__ModuleLoader__.load({
         "account.proxyNote": "仅影响当前账号；保存后自动重连生效。",
         "account.proxySaved": "代理地址已保存；留空保存可保留当前地址。",
         "account.proxyUrl": "代理地址",
+        "account.wecomWsUrl": "WebSocket URL",
+        "account.wecomWsUrlNote": "私有化部署时填写自定义长连接地址，留空使用官方默认地址；保存后自动重连生效。",
+        "account.wecomWsUrlPlaceholder": "默认 wss://openws.work.weixin.qq.com",
         "account.receive": "接收消息",
         "account.receiveDescription": "关闭后保留账号配置，但不接收新消息",
         "account.remark": "名称备注",
@@ -650,8 +672,20 @@ window.__ModuleLoader__.load({
         "account.telegramGroupPolicyNote": "仅影响当前账号群聊；若需普通消息送达，请将 Bot 设为群管理员或在 @BotFather 中关闭隐私模式（/setprivacy → Disable）。",
         "account.telegramThinkingDisplay": "展示思考过程",
         "account.telegramThinkingDisplayCollapsed": "折叠展示",
-        "account.telegramThinkingDisplayNote": "开启后，模型的思考过程会以可折叠引用块单独发送，点击可展开查看。群聊中所有成员均可展开，请在允许分享思考的部署开启。",
+        "account.telegramThinkingDisplayNote": "开启后，模型的思考过程会以折叠形式单独展示，点击可展开查看。群聊中所有成员均可展开，请在允许分享思考的部署开启。",
         "account.telegramThinkingDisplayOff": "关闭",
+        "account.threadSessions": "群回复串会话隔离",
+        "account.threadSessionsIsolated": "独立会话",
+        "account.threadSessionsNote": "开启后飞书群聊回复串将按话题独立会话与上下文；默认关闭。",
+        "account.threadSessionsOff": "关闭",
+        "account.mentionTopicReply": "群大厅@开话题",
+        "account.mentionTopicReplyEnabled": "开启",
+        "account.mentionTopicReplyNote": "开启后，在飞书普通群大厅被 @ 时，自动以该消息为根发起独立话题回复，避免刷屏；默认关闭。",
+        "account.mentionTopicReplyOff": "关闭",
+        "account.skipInterimText": "只发送最终回复",
+        "account.skipInterimTextEnabled": "开启",
+        "account.skipInterimTextNote": "开启后拦截模型调用工具过程中的过渡叙述，仅在工具执行完毕后投递最终回复；默认关闭。",
+        "account.skipInterimTextOff": "关闭",
         "account.workspace": "工作区",
         "action.addAccount": "添加账号",
         "action.approve": "批准",
@@ -775,6 +809,8 @@ window.__ModuleLoader__.load({
         "field.telegram.token": "Bot Token",
         "field.wecom.botId": "Bot ID",
         "field.wecom.secret": "Secret",
+        "field.wecom.wsUrl": "WebSocket URL",
+        "field.wecom.wsUrl.placeholder": "默认 wss://openws.work.weixin.qq.com",
         "hover.copied": "已复制",
         "loading": "加载中…",
         "pending.notice": "有访问请求。批准后该用户才能驱动本机助手。",
@@ -901,6 +937,9 @@ window.__ModuleLoader__.load({
         "account.currentWorkspace": "Current workspace",
         "account.defaultName": "{channel} account {count}",
         "account.presetUnavailable": "Preset unavailable",
+        "account.groupAccess": "Group chat access",
+        "account.groupAll": "Allow all group members",
+        "account.groupDisabled": "Disable group chats",
         "account.privateAccess": "Private chat access",
         "account.privateAll": "Allow all DM users",
         "account.privateApproved": "Approved users only",
@@ -911,6 +950,9 @@ window.__ModuleLoader__.load({
         "account.proxyNote": "Affects only this account. The channel reconnects automatically after saving.",
         "account.proxySaved": "A proxy address is saved. Leave the field blank to keep it.",
         "account.proxyUrl": "Proxy address",
+        "account.wecomWsUrl": "WebSocket URL",
+        "account.wecomWsUrlNote": "Enter a custom WebSocket URL for on-premise deployments, or leave blank for the official default; reconnects automatically after saving.",
+        "account.wecomWsUrlPlaceholder": "Default: wss://openws.work.weixin.qq.com",
         "account.receive": "Receive messages",
         "account.receiveDescription": "Turn this off to keep the account settings without receiving new messages",
         "account.remark": "Name remark",
@@ -952,8 +994,20 @@ window.__ModuleLoader__.load({
         "account.telegramGroupPolicyNote": "Applies only to this account. To receive plain group messages, make the bot a group admin or disable privacy mode in @BotFather (/setprivacy → Disable).",
         "account.telegramThinkingDisplay": "Show thinking process",
         "account.telegramThinkingDisplayCollapsed": "Collapsed",
-        "account.telegramThinkingDisplayNote": "When enabled, reasoning is sent as an expandable quote block that users can tap to expand. All group members can view expanded reasoning.",
+        "account.telegramThinkingDisplayNote": "When enabled, reasoning is displayed in a collapsible block that users can tap to expand. All group members can view expanded reasoning.",
         "account.telegramThinkingDisplayOff": "Off",
+        "account.threadSessions": "Thread session isolation",
+        "account.threadSessionsIsolated": "Isolated sessions",
+        "account.threadSessionsNote": "When enabled, group message threads are isolated into separate sessions; disabled by default.",
+        "account.threadSessionsOff": "Off",
+        "account.mentionTopicReply": "Create topic on group mention",
+        "account.mentionTopicReplyEnabled": "Enabled",
+        "account.mentionTopicReplyNote": "When enabled, bot mentions in the main group chat will automatically create a reply thread with the message as root; disabled by default.",
+        "account.mentionTopicReplyOff": "Off",
+        "account.skipInterimText": "Deliver final reply only",
+        "account.skipInterimTextEnabled": "Enabled",
+        "account.skipInterimTextNote": "When enabled, suppresses interim narrations during tool calls and only sends the final response; disabled by default.",
+        "account.skipInterimTextOff": "Off",
         "account.workspace": "Workspace",
         "action.addAccount": "Add account",
         "action.approve": "Approve",
@@ -1077,6 +1131,8 @@ window.__ModuleLoader__.load({
         "field.telegram.token": "Bot Token",
         "field.wecom.botId": "Bot ID",
         "field.wecom.secret": "Secret",
+        "field.wecom.wsUrl": "WebSocket URL",
+        "field.wecom.wsUrl.placeholder": "Default: wss://openws.work.weixin.qq.com",
         "hover.copied": "Copied",
         "loading": "Loading…",
         "pending.notice": "There are access requests. Approve a user before they can control the local assistant.",
@@ -1203,6 +1259,9 @@ window.__ModuleLoader__.load({
         "account.currentWorkspace": "現在のワークスペース",
         "account.defaultName": "{channel} アカウント {count}",
         "account.presetUnavailable": "プリセット利用不可",
+        "account.groupAccess": "グループアクセス",
+        "account.groupAll": "全メンバーを許可",
+        "account.groupDisabled": "グループを無効化",
         "account.privateAccess": "DMアクセス許可",
         "account.privateAll": "すべてのDMユーザーを許可",
         "account.privateApproved": "承認済みユーザーのみ",
@@ -1213,6 +1272,9 @@ window.__ModuleLoader__.load({
         "account.proxyNote": "現在のアカウントにのみ影響します。保存後に自動再接続して反映されます。",
         "account.proxySaved": "プロキシアドレスは保存されています。空のまま保存すると現在のアドレスが維持されます。",
         "account.proxyUrl": "プロキシアドレス",
+        "account.wecomWsUrl": "WebSocket URL",
+        "account.wecomWsUrlNote": "オンプレミス展開の場合はカスタム WebSocket URL を入力し、公式デフォルトを使用する場合は空欄にします。保存後に自動再接続されます。",
+        "account.wecomWsUrlPlaceholder": "デフォルト wss://openws.work.weixin.qq.com",
         "account.receive": "メッセージを受信",
         "account.receiveDescription": "無効にするとアカウント設定を維持したまま新規メッセージを受信しません",
         "account.remark": "名称備考",
@@ -1254,8 +1316,20 @@ window.__ModuleLoader__.load({
         "account.telegramGroupPolicyNote": "現在のアカウントのグループにのみ影響します。通常のメッセージを受信するには、Botをグループ管理者に設定するか、@BotFatherでプライバシーモードを無効にしてください（/setprivacy → Disable）。",
         "account.telegramThinkingDisplay": "思考プロセスの表示",
         "account.telegramThinkingDisplayCollapsed": "折りたたみ表示",
-        "account.telegramThinkingDisplayNote": "有効にすると、思考過程が折りたたみ可能な引用ブロックとして送信され、タップして展開できます。グループ内の全員が展開して閲覧可能です。",
+        "account.telegramThinkingDisplayNote": "有効にすると、思考過程が折りたたみ可能なブロックとして送信され、タップして展開できます。グループ内の全員が展開して閲覧可能です。",
         "account.telegramThinkingDisplayOff": "オフ",
+        "account.threadSessions": "スレッドセッション分離",
+        "account.threadSessionsIsolated": "スレッドごとに分離",
+        "account.threadSessionsNote": "有効にすると、グループ返信スレッドごとに独立したセッションとコンテキストが保持されます。デフォルトは無効です。",
+        "account.threadSessionsOff": "オフ",
+        "account.mentionTopicReply": "メンション時にトピック作成",
+        "account.mentionTopicReplyEnabled": "有効",
+        "account.mentionTopicReplyNote": "有効にすると、グループのメインチャットで@メンションされた際に、そのメッセージをルートとして返信スレッドを自動作成します。デフォルトは無効です。",
+        "account.mentionTopicReplyOff": "オフ",
+        "account.skipInterimText": "最終返信のみ送信",
+        "account.skipInterimTextEnabled": "有効",
+        "account.skipInterimTextNote": "有効にすると、ツール呼び出し中の経過テキストを非表示にし、最終的な回答のみを送信します。デフォルトは無効です。",
+        "account.skipInterimTextOff": "オフ",
         "account.workspace": "ワークスペース",
         "action.addAccount": "アカウントを追加",
         "action.approve": "承認",
@@ -1379,6 +1453,8 @@ window.__ModuleLoader__.load({
         "field.telegram.token": "Bot Token",
         "field.wecom.botId": "Bot ID",
         "field.wecom.secret": "Secret",
+        "field.wecom.wsUrl": "WebSocket URL",
+        "field.wecom.wsUrl.placeholder": "デフォルト wss://openws.work.weixin.qq.com",
         "hover.copied": "コピー完了",
         "loading": "読み込み中…",
         "pending.notice": "アクセスリクエストがあります。承認されたユーザーのみがローカルアシスタントを操作できます。",
@@ -1505,6 +1581,9 @@ window.__ModuleLoader__.load({
         "account.currentWorkspace": "Espacio de trabajo actual",
         "account.defaultName": "Cuenta de {channel} {count}",
         "account.presetUnavailable": "Preajuste no disponible",
+        "account.groupAccess": "Acceso a grupos",
+        "account.groupAll": "Permitir a todos los miembros",
+        "account.groupDisabled": "Desactivar grupos",
         "account.privateAccess": "Acceso a chat privado",
         "account.privateAll": "Permitir a todos los usuarios de DM",
         "account.privateApproved": "Solo usuarios aprobados",
@@ -1515,6 +1594,9 @@ window.__ModuleLoader__.load({
         "account.proxyNote": "Afecta solo a esta cuenta. El canal se reconecta automáticamente al guardar.",
         "account.proxySaved": "Se ha guardado una dirección de proxy. Deje el campo en blanco para conservarla.",
         "account.proxyUrl": "Dirección del proxy",
+        "account.wecomWsUrl": "WebSocket URL",
+        "account.wecomWsUrlNote": "Ingrese una URL de WebSocket personalizada para implementaciones locales o déjela en blanco para el valor predeterminado oficial; se reconecta automáticamente al guardar.",
+        "account.wecomWsUrlPlaceholder": "Predeterminado: wss://openws.work.weixin.qq.com",
         "account.receive": "Recibir mensajes",
         "account.receiveDescription": "Desactive esto para conservar la configuración de la cuenta sin recibir nuevos mensajes",
         "account.remark": "Observación del nombre",
@@ -1556,8 +1638,20 @@ window.__ModuleLoader__.load({
         "account.telegramGroupPolicyNote": "Afecta solo a los grupos de esta cuenta. Para recibir mensajes normales, haga administrador al bot o desactive el modo de privacidad en @BotFather (/setprivacy → Disable).",
         "account.telegramThinkingDisplay": "Mostrar proceso de razonamiento",
         "account.telegramThinkingDisplayCollapsed": "Plegado",
-        "account.telegramThinkingDisplayNote": "Cuando está habilitado, el razonamiento se envía como un bloque de cita desplegable que los usuarios pueden tocar para expandir. Todos los miembros pueden verlo.",
+        "account.telegramThinkingDisplayNote": "Cuando está habilitado, el razonamiento se envía como un bloque desplegable que los usuarios pueden tocar para expandir. Todos los miembros pueden verlo.",
         "account.telegramThinkingDisplayOff": "Desactivado",
+        "account.threadSessions": "Aislamiento de sesiones de hilos",
+        "account.threadSessionsIsolated": "Sesiones aisladas",
+        "account.threadSessionsNote": "Al activarse, los hilos de mensajes en grupos se aíslan en sesiones independientes; desactivado por defecto.",
+        "account.threadSessionsOff": "Desactivado",
+        "account.mentionTopicReply": "Crear tema al mencionar en grupo",
+        "account.mentionTopicReplyEnabled": "Activado",
+        "account.mentionTopicReplyNote": "Al activarse, las menciones en el chat grupal principal crean automáticamente un hilo de respuestas como raíz; desactivado por defecto.",
+        "account.mentionTopicReplyOff": "Desactivado",
+        "account.skipInterimText": "Enviar solo respuesta final",
+        "account.skipInterimTextEnabled": "Activado",
+        "account.skipInterimTextNote": "Al activarse, suprime las narraciones intermedias durante llamadas a herramientas y solo entrega la respuesta final; desactivado por defecto.",
+        "account.skipInterimTextOff": "Desactivado",
         "account.workspace": "Espacio de trabajo",
         "action.addAccount": "Añadir cuenta",
         "action.approve": "Aprobar",
@@ -1681,6 +1775,8 @@ window.__ModuleLoader__.load({
         "field.telegram.token": "Bot Token",
         "field.wecom.botId": "Bot ID",
         "field.wecom.secret": "Secret",
+        "field.wecom.wsUrl": "WebSocket URL",
+        "field.wecom.wsUrl.placeholder": "Predeterminado: wss://openws.work.weixin.qq.com",
         "hover.copied": "Copiado",
         "loading": "Cargando…",
         "pending.notice": "Hay solicitudes de acceso. Apruebe a un usuario para que pueda controlar el asistente local.",
@@ -1807,6 +1903,9 @@ window.__ModuleLoader__.load({
         "account.currentWorkspace": "Espace de travail actuel",
         "account.defaultName": "Compte {channel} {count}",
         "account.presetUnavailable": "Préréglage indisponible",
+        "account.groupAccess": "Accès aux groupes",
+        "account.groupAll": "Autoriser tous les membres",
+        "account.groupDisabled": "Désactiver les groupes",
         "account.privateAccess": "Accès aux messages privés",
         "account.privateAll": "Autoriser tous les utilisateurs en MP",
         "account.privateApproved": "Utilisateurs approuvés uniquement",
@@ -1817,6 +1916,9 @@ window.__ModuleLoader__.load({
         "account.proxyNote": "Ne concerne que ce compte. Le canal se reconnecte automatiquement après enregistrement.",
         "account.proxySaved": "Une adresse de proxy est enregistrée. Laissez vide pour la conserver.",
         "account.proxyUrl": "Adresse du proxy",
+        "account.wecomWsUrl": "WebSocket URL",
+        "account.wecomWsUrlNote": "Saisissez une URL WebSocket personnalisée pour les déploiements sur site, ou laissez vide pour la valeur par défaut officielle ; se reconnecte automatiquement après enregistrement.",
+        "account.wecomWsUrlPlaceholder": "Par défaut : wss://openws.work.weixin.qq.com",
         "account.receive": "Recevoir des messages",
         "account.receiveDescription": "Désactivez cette option pour conserver les paramètres sans recevoir de nouveaux messages",
         "account.remark": "Remarque sur le nom",
@@ -1858,8 +1960,20 @@ window.__ModuleLoader__.load({
         "account.telegramGroupPolicyNote": "Ne concerne que ce compte. Pour recevoir les messages ordinaires, nommez le bot administrateur ou désactivez le mode confidentialité dans @BotFather (/setprivacy → Disable).",
         "account.telegramThinkingDisplay": "Affichage du raisonnement",
         "account.telegramThinkingDisplayCollapsed": "Replié",
-        "account.telegramThinkingDisplayNote": "Si activé, le raisonnement est envoyé sous forme de bloc de citation pliable pouvant être déroulé au toucher. Visible par tous les membres du groupe.",
+        "account.telegramThinkingDisplayNote": "Si activé, le raisonnement est envoyé sous forme de bloc pliable pouvant être déroulé au toucher. Visible par tous les membres du groupe.",
         "account.telegramThinkingDisplayOff": "Désactivé",
+        "account.threadSessions": "Isolation des sessions de fil",
+        "account.threadSessionsIsolated": "Sessions isolées",
+        "account.threadSessionsNote": "Une fois activé, les fils de messages de groupe sont isolés dans des sessions distinctes ; désactivé par défaut.",
+        "account.threadSessionsOff": "Désactivé",
+        "account.mentionTopicReply": "Créer un sujet sur mention de groupe",
+        "account.mentionTopicReplyEnabled": "Activé",
+        "account.mentionTopicReplyNote": "Une fois activé, les mentions dans le salon principal de groupe créent automatiquement un fil de réponses racine ; désactivé par défaut.",
+        "account.mentionTopicReplyOff": "Désactivé",
+        "account.skipInterimText": "Envoyer uniquement la réponse finale",
+        "account.skipInterimTextEnabled": "Activé",
+        "account.skipInterimTextNote": "Une fois activé, supprime les narrations intermédiaires pendant les appels d'outils et ne livre que la réponse finale ; désactivé par défaut.",
+        "account.skipInterimTextOff": "Désactivé",
         "account.workspace": "Espace de travail",
         "action.addAccount": "Ajouter un compte",
         "action.approve": "Approuver",
@@ -1983,6 +2097,8 @@ window.__ModuleLoader__.load({
         "field.telegram.token": "Bot Token",
         "field.wecom.botId": "Bot ID",
         "field.wecom.secret": "Secret",
+        "field.wecom.wsUrl": "WebSocket URL",
+        "field.wecom.wsUrl.placeholder": "Par défaut : wss://openws.work.weixin.qq.com",
         "hover.copied": "Copié",
         "loading": "Chargement…",
         "pending.notice": "Demandes d'accès en attente. Approuvez un utilisateur pour lui permettre de piloter l'assistant local.",
@@ -2109,6 +2225,9 @@ window.__ModuleLoader__.load({
         "account.currentWorkspace": "Aktueller Arbeitsbereich",
         "account.defaultName": "{channel}-Konto {count}",
         "account.presetUnavailable": "Voreinstellung nicht verfügbar",
+        "account.groupAccess": "Gruppenzugriff",
+        "account.groupAll": "Alle Mitglieder zulassen",
+        "account.groupDisabled": "Gruppen deaktivieren",
         "account.privateAccess": "Privatchat-Zugriff",
         "account.privateAll": "Alle DM-Benutzer zulassen",
         "account.privateApproved": "Nur genehmigte Benutzer",
@@ -2119,6 +2238,9 @@ window.__ModuleLoader__.load({
         "account.proxyNote": "Betrifft nur dieses Konto. Der Kanal verbindet sich nach dem Speichern automatisch neu.",
         "account.proxySaved": "Eine Proxy-Adresse ist gespeichert. Feld leer lassen, um sie beizubehalten.",
         "account.proxyUrl": "Proxy-Adresse",
+        "account.wecomWsUrl": "WebSocket URL",
+        "account.wecomWsUrlNote": "Geben Sie eine benutzerdefinierte WebSocket-URL für On-Premise-Bereitstellungen ein oder lassen Sie das Feld leer für den offiziellen Standard; verbindet sich nach dem Speichern automatisch neu.",
+        "account.wecomWsUrlPlaceholder": "Standard: wss://openws.work.weixin.qq.com",
         "account.receive": "Nachrichten empfangen",
         "account.receiveDescription": "Ausschalten, um Kontoeinstellungen zu behalten, ohne neue Nachrichten zu empfangen",
         "account.remark": "Namensnotiz",
@@ -2160,8 +2282,20 @@ window.__ModuleLoader__.load({
         "account.telegramGroupPolicyNote": "Gilt nur für Gruppen dieses Kontos. Um reguläre Nachrichten zu empfangen, ernennen Sie den Bot zum Admin oder deaktivieren Sie den Datenschutzmodus in @BotFather (/setprivacy → Disable).",
         "account.telegramThinkingDisplay": "Denkprozess anzeigen",
         "account.telegramThinkingDisplayCollapsed": "Eingeklappt",
-        "account.telegramThinkingDisplayNote": "Wenn aktiviert, wird das Reasoning als einklappbarer Zitatblock gesendet, der angetippt werden kann. Alle Gruppenmitglieder können ihn einsehen.",
+        "account.telegramThinkingDisplayNote": "Wenn aktiviert, wird das Reasoning als einklappbarer Block gesendet, der angetippt werden kann. Alle Gruppenmitglieder können ihn einsehen.",
         "account.telegramThinkingDisplayOff": "Aus",
+        "account.threadSessions": "Thread-Sitzungsisolation",
+        "account.threadSessionsIsolated": "Isolierte Sitzungen",
+        "account.threadSessionsNote": "Wenn aktiviert, werden Gruppen-Nachrichten-Threads in separate Sitzungen isoliert; standardmäßig deaktiviert.",
+        "account.threadSessionsOff": "Aus",
+        "account.mentionTopicReply": "Thema bei Gruppen-Erwähnung erstellen",
+        "account.mentionTopicReplyEnabled": "Aktiviert",
+        "account.mentionTopicReplyNote": "Wenn aktiviert, wird bei einer Erwähnung im Hauptchat der Gruppe automatisch ein Antwort-Thread als Wurzel erstellt; standardmäßig deaktiviert.",
+        "account.mentionTopicReplyOff": "Aus",
+        "account.skipInterimText": "Nur finale Antwort senden",
+        "account.skipInterimTextEnabled": "Aktiviert",
+        "account.skipInterimTextNote": "Wenn aktiviert, werden Zwischenberichte während Tool-Aufrufen unterdrückt und nur die finale Antwort gesendet; standardmäßig deaktiviert.",
+        "account.skipInterimTextOff": "Aus",
         "account.workspace": "Arbeitsbereich",
         "action.addAccount": "Konto hinzufügen",
         "action.approve": "Genehmigen",
@@ -2285,6 +2419,8 @@ window.__ModuleLoader__.load({
         "field.telegram.token": "Bot Token",
         "field.wecom.botId": "Bot ID",
         "field.wecom.secret": "Secret",
+        "field.wecom.wsUrl": "WebSocket URL",
+        "field.wecom.wsUrl.placeholder": "Standard: wss://openws.work.weixin.qq.com",
         "hover.copied": "Kopiert",
         "loading": "Wird geladen…",
         "pending.notice": "Es liegen Zugriffsanfragen vor. Genehmigen Sie Benutzer, damit sie den lokalen Assistenten steuern können.",
@@ -2411,6 +2547,9 @@ window.__ModuleLoader__.load({
         "account.currentWorkspace": "Текущая рабочая область",
         "account.defaultName": "Аккаунт {channel} {count}",
         "account.presetUnavailable": "Пресет недоступен",
+        "account.groupAccess": "Доступ к группам",
+        "account.groupAll": "Разрешить всем участникам",
+        "account.groupDisabled": "Отключить группы",
         "account.privateAccess": "Доступ к личным сообщениям",
         "account.privateAll": "Разрешить всем пользователям в ЛС",
         "account.privateApproved": "Только одобренные пользователи",
@@ -2421,6 +2560,9 @@ window.__ModuleLoader__.load({
         "account.proxyNote": "Влияет только на этот аккаунт. Канал автоматически переподключается после сохранения.",
         "account.proxySaved": "Адрес прокси сохранен. Оставьте поле пустым, чтобы сохранить его.",
         "account.proxyUrl": "Адрес прокси",
+        "account.wecomWsUrl": "WebSocket URL",
+        "account.wecomWsUrlNote": "Укажите пользовательский URL WebSocket для локального развертывания или оставьте пустым для официального адреса по умолчанию; переподключается автоматически после сохранения.",
+        "account.wecomWsUrlPlaceholder": "По умолчанию: wss://openws.work.weixin.qq.com",
         "account.receive": "Прием сообщений",
         "account.receiveDescription": "Отключите, чтобы сохранить настройки аккаунта без приема новых сообщений",
         "account.remark": "Примечание к имени",
@@ -2462,8 +2604,20 @@ window.__ModuleLoader__.load({
         "account.telegramGroupPolicyNote": "Влияет только на группы этого аккаунта. Чтобы бот получал обычные сообщения, сделайте его администратором или отключите режим конфиденциальности в @BotFather (/setprivacy → Disable).",
         "account.telegramThinkingDisplay": "Отображение хода мыслей",
         "account.telegramThinkingDisplayCollapsed": "Свернуто",
-        "account.telegramThinkingDisplayNote": "Если включено, ход мыслей отправляется в виде сворачиваемого цитатного блока. Все участники группы могут развернуть и просмотреть его.",
+        "account.telegramThinkingDisplayNote": "Если включено, ход мыслей отправляется в виде сворачиваемого блока. Все участники группы могут развернуть и просмотреть его.",
         "account.telegramThinkingDisplayOff": "Выкл",
+        "account.threadSessions": "Изоляция сессий тредов",
+        "account.threadSessionsIsolated": "Изолированные сессии",
+        "account.threadSessionsNote": "При включении цепочки ответов в группах изолируются в отдельные сессии; по умолчанию выключено.",
+        "account.threadSessionsOff": "Выкл",
+        "account.mentionTopicReply": "Создавать тред при упоминании в группе",
+        "account.mentionTopicReplyEnabled": "Вкл",
+        "account.mentionTopicReplyNote": "При включении упоминания в общем чате группы автоматически создают тред ответов от исходного сообщения; по умолчанию выключено.",
+        "account.mentionTopicReplyOff": "Выкл",
+        "account.skipInterimText": "Отправлять только итоговый ответ",
+        "account.skipInterimTextEnabled": "Вкл",
+        "account.skipInterimTextNote": "При включении промежуточные пояснения во время вызова инструментов скрываются, отправляется только итоговый ответ; по умолчанию выключено.",
+        "account.skipInterimTextOff": "Выкл",
         "account.workspace": "Рабочая область",
         "action.addAccount": "Добавить аккаунт",
         "action.approve": "Одобрить",
@@ -2587,6 +2741,8 @@ window.__ModuleLoader__.load({
         "field.telegram.token": "Bot Token",
         "field.wecom.botId": "Bot ID",
         "field.wecom.secret": "Secret",
+        "field.wecom.wsUrl": "WebSocket URL",
+        "field.wecom.wsUrl.placeholder": "По умолчанию: wss://openws.work.weixin.qq.com",
         "hover.copied": "Скопировано",
         "loading": "Загрузка…",
         "pending.notice": "Есть запросы на доступ. Одобрите пользователя, чтобы он мог взаимодействовать с локальным ассистентом.",
@@ -2713,6 +2869,9 @@ window.__ModuleLoader__.load({
         "account.currentWorkspace": "Espaço de trabalho atual",
         "account.defaultName": "Conta do {channel} {count}",
         "account.presetUnavailable": "Predefinição indisponível",
+        "account.groupAccess": "Acesso a grupos",
+        "account.groupAll": "Permitir todos os membros",
+        "account.groupDisabled": "Desativar grupos",
         "account.privateAccess": "Acesso ao chat privado",
         "account.privateAll": "Permitir todos os usuários em DM",
         "account.privateApproved": "Apenas usuários aprovados",
@@ -2723,6 +2882,9 @@ window.__ModuleLoader__.load({
         "account.proxyNote": "Afeta apenas esta conta. O canal reconecta automaticamente após salvar.",
         "account.proxySaved": "Um endereço de proxy foi salvo. Deixe em branco para mantê-lo.",
         "account.proxyUrl": "Endereço do proxy",
+        "account.wecomWsUrl": "WebSocket URL",
+        "account.wecomWsUrlNote": "Insira uma URL WebSocket personalizada para implantações locais ou deixe em branco para o padrão oficial; reconecta automaticamente após salvar.",
+        "account.wecomWsUrlPlaceholder": "Padrão: wss://openws.work.weixin.qq.com",
         "account.receive": "Receber mensagens",
         "account.receiveDescription": "Desative para manter as configurações da conta sem receber novas mensagens",
         "account.remark": "Observação do nome",
@@ -2764,8 +2926,20 @@ window.__ModuleLoader__.load({
         "account.telegramGroupPolicyNote": "Aplica-se apenas aos grupos desta conta. Para receber mensagens normais, torne o bot administrador ou desative o modo de privacidade no @BotFather (/setprivacy → Disable).",
         "account.telegramThinkingDisplay": "Exibir processo de pensamento",
         "account.telegramThinkingDisplayCollapsed": "Recolhido",
-        "account.telegramThinkingDisplayNote": "Quando ativado, o raciocínio é enviado como um bloco de citação expansível que pode ser aberto com um toque. Visível para todos no grupo.",
-        "account.telegramThinkingDisplayOff": "Desativado",
+        "account.telegramThinkingDisplayNote": "Quando ativado, o raciocínio é enviado como um bloco expansível que pode ser aberto com um toque. Visível para todos no grupo.",
+        "account.telegramThinkingDisplayOff": "Desactivado",
+        "account.threadSessions": "Isolamento de sessões de tópicos",
+        "account.threadSessionsIsolated": "Sessões isoladas",
+        "account.threadSessionsNote": "Quando ativado, os tópicos de mensagens em grupos são isolados em sessões separadas; desativado por padrão.",
+        "account.threadSessionsOff": "Desativado",
+        "account.mentionTopicReply": "Criar tópico ao mencionar no grupo",
+        "account.mentionTopicReplyEnabled": "Ativado",
+        "account.mentionTopicReplyNote": "Quando ativado, as menções no chat principal do grupo criam automaticamente um tópico de resposta como raiz; desativado por padrão.",
+        "account.mentionTopicReplyOff": "Desativado",
+        "account.skipInterimText": "Enviar apenas resposta final",
+        "account.skipInterimTextEnabled": "Ativado",
+        "account.skipInterimTextNote": "Quando ativado, suprime narrações intermediárias durante chamadas de ferramentas e entrega apenas a resposta final; desativado por padrão.",
+        "account.skipInterimTextOff": "Desativado",
         "account.workspace": "Espaço de trabalho",
         "action.addAccount": "Adicionar conta",
         "action.approve": "Aprovar",
@@ -2889,6 +3063,8 @@ window.__ModuleLoader__.load({
         "field.telegram.token": "Bot Token",
         "field.wecom.botId": "Bot ID",
         "field.wecom.secret": "Secret",
+        "field.wecom.wsUrl": "WebSocket URL",
+        "field.wecom.wsUrl.placeholder": "Padrão: wss://openws.work.weixin.qq.com",
         "hover.copied": "Copiado",
         "loading": "Carregando…",
         "pending.notice": "Existem solicitações de acesso. Aprove um usuário para permitir que ele controle o assistente local.",
@@ -3012,9 +3188,6 @@ window.__ModuleLoader__.load({
     };
     const fallbackT = (key) => key;
     const h = React.createElement;
-    function HostThemeProvider({ children }) {
-      return children;
-    }
 
     const QUEUE_ICON_PATHS = '<path d="M5 6.75H11"/><path d="M5 9H8"/><path d="M2.37067 11.2497C1.5872 9.89252 1.32042 8.29798 1.61945 6.7597C1.91847 5.22141 2.76317 3.84293 3.99801 2.87809C5.23285 1.91325 6.7747 1.427 8.33964 1.50888C9.90458 1.59076 11.3873 2.23526 12.5147 3.32369C13.6422 4.41232 14.3384 5.8717 14.4751 7.43304C14.6118 8.99438 14.1797 10.5525 13.2585 11.8205C12.3372 13.0885 10.9889 13.9809 9.4617 14.3334C8.18666 14.6277 6.8587 14.529 5.64964 14.0601C5.17095 13.8745 4.76937 13.4929 4.26509 13.3963C3.67389 13.2832 2.95232 13.5595 2.0377 14.3334"/>';
     const QUEUE_ICON_SVG = `<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 16 16" fill="none" stroke="black" stroke-width="1.3" stroke-linecap="round" stroke-linejoin="round">${QUEUE_ICON_PATHS}</svg>`;
@@ -3023,7 +3196,9 @@ window.__ModuleLoader__.load({
     const CSS = `
 .ima-page,.ima-account-modal,.ima-bind-modal,.ima-inspector{--ima-text:var(--dsw-alias-label-primary,var(--dsh-text,#e6edf3));--ima-muted:var(--dsw-alias-label-tertiary,var(--dsh-text-muted,#8b949e));--ima-line:var(--dsw-alias-border-l2,var(--dsh-border,rgba(255,255,255,.1)));--ima-card:var(--dsw-alias-bg-layer-2,rgba(255,255,255,.04));--ima-card-hover:var(--dsw-alias-interactive-bg-hover,rgba(255,255,255,.06));--ima-ok:var(--dsw-alias-state-success-primary,#3fb950);--ima-warning:var(--dsw-alias-state-warning-primary,#d29922);--ima-danger:var(--dsw-alias-state-error-primary,#f85149);--ima-accent:var(--dsw-alias-brand-primary,#4b7cff)}
 .ima-page{box-sizing:border-box;max-width:none;width:100%;margin:0;padding:0 0 32px;color:var(--ima-text)}
-.ima-head{display:flex;flex-direction:column;align-items:stretch;gap:12px;margin-bottom:12px}
+.ima-section-card{box-sizing:border-box;display:flex;flex-direction:column;gap:12px;padding:18px 20px;background:var(--dsw-alias-bg-layer-2,#18181b);border:1px solid var(--dsw-alias-border-l1,rgba(255,255,255,0.08));border-radius:12px;margin-bottom:16px}
+body:not([data-ds-dark-theme]) .ima-section-card{background:var(--dsw-alias-bg-layer-2,#ffffff);border-color:var(--dsw-alias-border-l1,rgba(0,0,0,0.08))}
+.ima-head{display:flex;flex-direction:column;align-items:stretch;gap:12px;margin-bottom:0}
 .ima-heading h2,.ima-title{margin:0;font-size:24px;line-height:32px;font-weight:600;letter-spacing:-.4px;white-space:nowrap;text-align:left}
 .ima-title-row{display:flex;align-items:center;gap:8px 12px;min-width:0;flex-wrap:wrap}
 .ima-title-links{display:flex;align-items:center;gap:8px;flex-wrap:wrap}
@@ -3058,7 +3233,13 @@ window.__ModuleLoader__.load({
 .ima-feedback-title{font-weight:550;line-height:20px}
 .ima-pending-list{display:flex;flex-direction:column;gap:6px;width:100%}
 .ima-pending-row{display:flex;gap:8px;align-items:center;padding:4px 0}
-.ima-wrap{display:flex;flex-direction:column;min-height:0;flex:1;height:100%;overflow:hidden}.ima-official-tree{flex:1;min-height:0;display:flex;flex-direction:column;overflow:hidden}
+.ima-wrap{display:flex;flex-direction:column;min-height:0;flex:1;height:100%;overflow:hidden;--ima-strip-h:42px}.ima-official-tree{flex:1;min-height:0;display:flex;flex-direction:column;overflow:hidden}
+/* Issue #100：宿主工作区树按 max-height:100cqh 自撑满侧栏滚动区，页签条叠在它上面会让整个壳
+   比滚动区高出页签条的高度，滚动区因此多出可滚距离 —— 滚一格就把页签裁出可视区。
+   把壳内宿主树的高度上限扣掉页签条高度，壳正好等于滚动区，页签永远不动。
+   高度走变量：分段页签 42px（上 2 + 32 + 下 8），无宿主分段页签时兜底页签 25px（4 + 20 + 1）。 */
+.ima-official-tree>*{max-height:calc(100cqh - var(--ima-strip-h,42px))!important}
+.ima-wrap:has(>.ima-tabs){--ima-strip-h:25px}
 .ima-tabs-wrap{display:flex;margin:2px var(--dsh-sidebar-inline-padding,12px) 8px 0;padding:0;width:auto}
 .ima-tabs-wrap .ima-segmented-tabs{display:grid!important;width:100%!important;box-sizing:border-box!important;height:32px!important;min-height:32px!important;max-height:32px!important;padding:2px!important;border:0!important;border-radius:var(--dsw-radius-sm,8px)!important;box-shadow:inset 0 0 0 .5px var(--dsw-alias-border-l2,rgba(255,255,255,.08))!important;background:var(--dsw-alias-bg-layer-1,rgba(255,255,255,.02))!important}
 .ima-tabs-wrap .ima-segmented-tabs>span{inset:2px auto 2px 2px!important;width:calc((100% - 4px)/var(--ima-tab-count,2))!important;border-radius:6px!important;border:0.5px solid var(--dsw-alias-border-l3,rgba(255,255,255,.12))!important;background:var(--dsw-alias-bg-layer-3,rgba(255,255,255,.08))!important;box-shadow:none!important}
@@ -3219,33 +3400,81 @@ window.__ModuleLoader__.load({
 
     let requestHostSessionRefresh = () => {};
     let channelSessionIds = new Set();
+    let channelDraftIds = new Set();
     let channelSessionChannels = new Map();
+    let channelSessionAccounts = new Map();
+    let channelAccountMeta = new Map();
     let channelMembershipRevision = 0;
     const channelMembershipListeners = new Set();
+    function parsePlatformFromChannelId(id) {
+      const val = String(id || "");
+      const split = val.indexOf("_");
+      return split > 0 ? val.slice(0, split) : val;
+    }
+    const isImSessionPrefix = (id) => {
+      const val = String(id || "");
+      return val.startsWith("dsh-im-session-") || val.startsWith("im:");
+    };
     function updateChannelMembership(groups) {
       const next = new Set();
+      const drafts = new Set();
       const channels = new Map();
-      for (const group of groups) {
+      const accounts = new Map();
+      const meta = new Map();
+      for (const group of groups || []) {
+        const platform = group.platform || parsePlatformFromChannelId(group.id);
+        const accountId = group.accountId || group.id;
+        meta.set(accountId, {
+          id: accountId,
+          accountId,
+          platform,
+          label: group.label || "",
+        });
         for (const session of group.sessions || []) {
+          const id = String(session.sessionId);
           next.add(session.sessionId);
-          channels.set(String(session.sessionId), group.id);
+          if (!session.adopted && !session.detached && isImSessionPrefix(id)) drafts.add(id);
+          channels.set(id, platform);
+          accounts.set(id, accountId);
         }
       }
-      let changed = next.size !== channelSessionIds.size || [...next].some(id => !channelSessionIds.has(id));
+      let changed = next.size !== channelSessionIds.size || [...next].some(id => !channelSessionIds.has(id))
+        || drafts.size !== channelDraftIds.size || [...drafts].some(id => !channelDraftIds.has(id));
       if (!changed) {
         for (const [id, channel] of channels) {
           if (channelSessionChannels.get(id) !== channel) { changed = true; break; }
         }
       }
+      if (!changed) {
+        for (const [id, account] of accounts) {
+          if (channelSessionAccounts.get(id) !== account) { changed = true; break; }
+        }
+      }
+      if (!changed) {
+        if (meta.size !== channelAccountMeta.size) {
+          changed = true;
+        } else {
+          for (const [id, item] of meta) {
+            const prev = channelAccountMeta.get(id);
+            if (!prev || prev.label !== item.label || prev.platform !== item.platform) {
+              changed = true;
+              break;
+            }
+          }
+        }
+      }
       if (changed) {
         channelSessionIds = next;
+        channelDraftIds = drafts;
         channelSessionChannels = channels;
+        channelSessionAccounts = accounts;
+        channelAccountMeta = meta;
         channelMembershipRevision += 1;
         for (const listener of channelMembershipListeners) listener();
       }
       try { requestHostSessionRefresh(changed); } catch { /* 下次频道轮询继续重试 */ }
     }
-    /** IM 会话 ID 包含账号实例；接口映射兼容沿用普通 ID 的已接入会话。 */
+    /** IM 会话 ID 所属渠道平台（如 weixin/feishu），供会话行图标展示。 */
     function channelIdOfSession(sessionId) {
       const value = String(sessionId || "");
       const mapped = channelSessionChannels.get(value);
@@ -3258,10 +3487,21 @@ window.__ModuleLoader__.load({
       const platform = instance.split("_", 1)[0];
       return platform || undefined;
     }
+    /** IM 会话 ID 所属具体账号实例（如 feishu_1）。 */
+    function accountIdOfSession(sessionId) {
+      const value = String(sessionId || "");
+      const mapped = channelSessionAccounts.get(value);
+      if (mapped) return mapped;
+      if (!value.startsWith("im:")) return channelSessionChannels.get(value);
+      const rest = value.slice(3);
+      const split = rest.indexOf(":");
+      const instance = split > 0 ? rest.slice(0, split) : rest;
+      return instance || undefined;
+    }
     // 新旧两代 IM 前缀都要认，否则存量会话升级后会掉出渠道页签。
     const isChannelSession = (id) => {
-      const value = String(id);
-      return value.startsWith("dsh-im-session-") || value.startsWith("im:") || channelSessionIds.has(value);
+      const value = String(id || "");
+      return isImSessionPrefix(value) || channelSessionIds.has(value);
     };
     const subscribeChannelMembership = (listener) => {
       channelMembershipListeners.add(listener);
@@ -3524,6 +3764,12 @@ window.__ModuleLoader__.load({
       const translated = t(key);
       return translated === key ? field.label : translated;
     }
+    function fieldPlaceholder(ch, field, t) {
+      const key = "field." + ch.id + "." + field.key + ".placeholder";
+      const translated = t(key);
+      if (translated !== key) return translated;
+      return field.placeholder || fieldLabel(ch, field, t);
+    }
     function hintOf(ch, t) {
       const key = "qr." + ch.id;
       const translated = t(key);
@@ -3766,6 +4012,7 @@ window.__ModuleLoader__.load({
           reasoningEffort: assistant && assistant.reasoningEffort || "",
           permission: defaults && defaults.permission || "",
           privateAccess: "approved",
+          groupAccess: "all",
           sendMode: "queue",
           segmentReply: false,
           segmentDelayMinSecs: 1,
@@ -3978,7 +4225,7 @@ window.__ModuleLoader__.load({
             h(Input, {
               type: f.secret ? "password" : "text",
               value: draft[f.key] || "",
-              placeholder: fieldLabel(ch, f, t),
+              placeholder: fieldPlaceholder(ch, f, t),
               onChange: (e) => setDraft({ ...draft, [f.key]: e.target.value }),
             }),
           )),
@@ -4039,6 +4286,60 @@ window.__ModuleLoader__.load({
       );
     }
 
+    function resolveThreadSessionsSelect(value) {
+      return Boolean(value && value.threadSessions) ? "isolated" : "off";
+    }
+
+    function threadSessionsPatch(next) {
+      return { threadSessions: next === "isolated" };
+    }
+
+    function resolveMentionTopicReplySelect(value) {
+      return Boolean(value && value.mentionTopicReply) ? "enabled" : "off";
+    }
+
+    function mentionTopicReplyPatch(next) {
+      return { mentionTopicReply: next === "enabled" };
+    }
+
+    function resolveSkipInterimTextSelect(value) {
+      return Boolean(value && value.skipInterimText) ? "enabled" : "off";
+    }
+
+    function skipInterimTextPatch(next) {
+      return { skipInterimText: next === "enabled" };
+    }
+
+    function filterAccountPlatformPayload(platform, patch, payload) {
+      const result = payload || {};
+      if (platform === "feishu" || platform === "lark") {
+        if (Object.prototype.hasOwnProperty.call(patch, "thinkingDisplay")) {
+          result.thinkingDisplay = patch.thinkingDisplay;
+        }
+      }
+      if (platform === "feishu" || platform === "lark") {
+        if (Object.prototype.hasOwnProperty.call(patch, "threadSessions")) {
+          result.threadSessions = patch.threadSessions;
+        }
+      }
+      if (platform === "feishu" || platform === "lark") {
+        if (Object.prototype.hasOwnProperty.call(patch, "mentionTopicReply")) {
+          result.mentionTopicReply = patch.mentionTopicReply;
+        }
+      }
+      if (platform === "feishu" || platform === "lark") {
+        if (Object.prototype.hasOwnProperty.call(patch, "skipInterimText")) {
+          result.skipInterimText = patch.skipInterimText;
+        }
+      }
+      if (platform === "wecom") {
+        if (Object.prototype.hasOwnProperty.call(patch, "wsUrl")) {
+          result.wsUrl = patch.wsUrl;
+        }
+      }
+      return result;
+    }
+
     function AccountSettingsPicker(props) {
       const t = props.t || fallbackT;
       const modelT = props.modelT || ((key) => key);
@@ -4065,6 +4366,7 @@ window.__ModuleLoader__.load({
       const cwd = value.cwd || "";
       const permission = value.permission || "";
       const privateAccess = value.privateAccess === "all" ? "all" : "approved";
+      const groupAccess = value.groupAccess === "approved" || value.groupAccess === "disabled" ? value.groupAccess : "all";
       const sendMode = value.sendMode === "steer" ? "steer" : "queue";
       const segmentSupported = typeof props.segmentReplySupported === "boolean"
         ? props.segmentReplySupported
@@ -4097,11 +4399,7 @@ window.__ModuleLoader__.load({
             ...((reasoning.efforts || []).map((item) => ({ id: item.id, name: item.name || item.id, description: item.description }))),
           ]
         : [];
-      const effortLabel = reasoning
-        ? ((efforts.find((item) => item.id === effectiveEffort) || {}).name || effectiveEffort || modelT("effort.providerDefault"))
-        : "";
       const permissionOptions = permissions.map((item) => ({ ...item, label: permissionLabel(item, t) }));
-      const currentPermission = permissionOptions.find((item) => item.value === permission);
       const update = (patch) => {
         setHint("");
         if (typeof props.onChange === "function") props.onChange(patch);
@@ -4243,6 +4541,75 @@ window.__ModuleLoader__.load({
           : thinkingTipAnchor,
       );
 
+      const threadSessionsTip = t("account.threadSessionsNote");
+      const threadSessionsTipAnchor = h("span", {
+        className: "ima-label-tip",
+        title: HostTooltip ? undefined : threadSessionsTip,
+        "aria-label": threadSessionsTip,
+        role: "button",
+        tabIndex: 0,
+        style: {
+          display: "inline-flex",
+          alignItems: "center",
+          cursor: "help",
+          color: "var(--dsw-alias-label-tertiary, var(--ima-muted))",
+          marginLeft: 2,
+        },
+      }, h(IconInfoOutline, { size: 12 }));
+
+      const threadSessionsLabel = h("span", { style: { display: "inline-flex", alignItems: "center", gap: 4 } },
+        h("span", null, t("account.threadSessions")),
+        HostTooltip
+          ? h(HostTooltip, { label: threadSessionsTip, portal: true, side: "top" }, threadSessionsTipAnchor)
+          : threadSessionsTipAnchor,
+      );
+
+      const mentionTopicReplyTip = t("account.mentionTopicReplyNote");
+      const mentionTopicReplyTipAnchor = h("span", {
+        className: "ima-label-tip",
+        title: HostTooltip ? undefined : mentionTopicReplyTip,
+        "aria-label": mentionTopicReplyTip,
+        role: "button",
+        tabIndex: 0,
+        style: {
+          display: "inline-flex",
+          alignItems: "center",
+          cursor: "help",
+          color: "var(--dsw-alias-label-tertiary, var(--ima-muted))",
+          marginLeft: 2,
+        },
+      }, h(IconInfoOutline, { size: 12 }));
+
+      const mentionTopicReplyLabel = h("span", { style: { display: "inline-flex", alignItems: "center", gap: 4 } },
+        h("span", null, t("account.mentionTopicReply")),
+        HostTooltip
+          ? h(HostTooltip, { label: mentionTopicReplyTip, portal: true, side: "top" }, mentionTopicReplyTipAnchor)
+          : mentionTopicReplyTipAnchor,
+      );
+
+      const skipInterimTextTip = t("account.skipInterimTextNote");
+      const skipInterimTextTipAnchor = h("span", {
+        className: "ima-label-tip",
+        title: HostTooltip ? undefined : skipInterimTextTip,
+        "aria-label": skipInterimTextTip,
+        role: "button",
+        tabIndex: 0,
+        style: {
+          display: "inline-flex",
+          alignItems: "center",
+          cursor: "help",
+          color: "var(--dsw-alias-label-tertiary, var(--ima-muted))",
+          marginLeft: 2,
+        },
+      }, h(IconInfoOutline, { size: 12 }));
+
+      const skipInterimTextLabel = h("span", { style: { display: "inline-flex", alignItems: "center", gap: 4 } },
+        h("span", null, t("account.skipInterimText")),
+        HostTooltip
+          ? h(HostTooltip, { label: skipInterimTextTip, portal: true, side: "top" }, skipInterimTextTipAnchor)
+          : skipInterimTextTipAnchor,
+      );
+
       const sessionIdleLabel = h("span", { style: { display: "inline-flex", alignItems: "center", gap: 4 } },
         h("span", null, t("account.sessionIdle")),
         HostTooltip
@@ -4347,6 +4714,17 @@ window.__ModuleLoader__.load({
           ],
           onChange: (next) => update({ privateAccess: next }),
         })),
+        field("group", t("account.groupAccess"), h(Select, {
+          className: "ima-account-picker",
+          value: groupAccess,
+          "aria-label": t("account.groupAccess"),
+          options: [
+            { value: "all", label: t("account.groupAll") },
+            { value: "approved", label: t("account.privateApproved") },
+            { value: "disabled", label: t("account.groupDisabled") },
+          ],
+          onChange: (next) => update({ groupAccess: next }),
+        })),
         field("sendMode", t("account.sendMode"), h(Select, {
           className: "ima-account-picker",
           value: sendMode,
@@ -4373,6 +4751,36 @@ window.__ModuleLoader__.load({
             { value: "collapsed", label: t("account.telegramThinkingDisplayCollapsed") },
           ],
           onChange: (next) => update({ thinkingDisplay: next === "collapsed" }),
+        })),
+        props.threadSessionsSupported && field("threadSessions", threadSessionsLabel, h(Select, {
+          className: "ima-account-picker",
+          value: resolveThreadSessionsSelect(value),
+          "aria-label": t("account.threadSessions"),
+          options: [
+            { value: "off", label: t("account.threadSessionsOff") },
+            { value: "isolated", label: t("account.threadSessionsIsolated") },
+          ],
+          onChange: (next) => update(threadSessionsPatch(next)),
+        })),
+        props.mentionTopicReplySupported && field("mentionTopicReply", mentionTopicReplyLabel, h(Select, {
+          className: "ima-account-picker",
+          value: resolveMentionTopicReplySelect(value),
+          "aria-label": t("account.mentionTopicReply"),
+          options: [
+            { value: "off", label: t("account.mentionTopicReplyOff") },
+            { value: "enabled", label: t("account.mentionTopicReplyEnabled") },
+          ],
+          onChange: (next) => update(mentionTopicReplyPatch(next)),
+        })),
+        props.skipInterimTextSupported && field("skipInterimText", skipInterimTextLabel, h(Select, {
+          className: "ima-account-picker",
+          value: resolveSkipInterimTextSelect(value),
+          "aria-label": t("account.skipInterimText"),
+          options: [
+            { value: "off", label: t("account.skipInterimTextOff") },
+            { value: "enabled", label: t("account.skipInterimTextEnabled") },
+          ],
+          onChange: (next) => update(skipInterimTextPatch(next)),
         })),
         segmentSupported && field("segmentReply", segmentReplyLabel, h(Select, {
           className: "ima-account-picker",
@@ -4506,6 +4914,7 @@ window.__ModuleLoader__.load({
       const [draft, setDraft] = useState(account);
       const [proxyModeDraft, setProxyModeDraft] = useState(account.proxyMode || "inherit");
       const [proxyUrlDraft, setProxyUrlDraft] = useState(account.proxyUrl || "");
+      const [wsUrlDraft, setWsUrlDraft] = useState(account.wsUrl || "");
       const [mentionPolicyDraft, setMentionPolicyDraft] = useState(
         account.mentionPolicy === "always" ? "always" : (account.freeChatGroups ? "custom" : "addressed")
       );
@@ -4551,7 +4960,7 @@ window.__ModuleLoader__.load({
         setDraft(account);
         setProxyModeDraft(account.proxyMode || "inherit");
         setNote("");
-      }, [account.id, account.cwd, account.permission, account.agentPreset, account.privateAccess, account.sendMode, account.sessionIdleMinutes, account.segmentReply, account.segmentDelayMinSecs, account.segmentDelayMaxSecs, account.proxyMode, account.proxyConfigured, JSON.stringify(account.commandPermissions), account.receiveEnabled, account.assistant && account.assistant.provider, account.assistant && account.assistant.model, account.assistant && account.assistant.reasoningEffort, account.thinkingDisplay]);
+      }, [account.id, account.cwd, account.permission, account.agentPreset, account.privateAccess, account.sendMode, account.groupAccess, account.sessionIdleMinutes, account.segmentReply, account.segmentDelayMinSecs, account.segmentDelayMaxSecs, account.proxyMode, account.proxyConfigured, JSON.stringify(account.commandPermissions), account.receiveEnabled, account.threadSessions, account.mentionTopicReply, account.skipInterimText, account.assistant && account.assistant.provider, account.assistant && account.assistant.model, account.assistant && account.assistant.reasoningEffort, account.thinkingDisplay]);
       useEffect(() => {
         if (accountIdRef.current !== account.id) {
           accountIdRef.current = account.id;
@@ -4562,6 +4971,9 @@ window.__ModuleLoader__.load({
       useEffect(() => {
         setProxyUrlDraft(account.proxyUrl || "");
       }, [account.id, account.proxyUrl]);
+      useEffect(() => {
+        setWsUrlDraft(account.wsUrl || "");
+      }, [account.id, account.wsUrl]);
       const save = (patch) => {
         const seq = ++saveSeq.current;
         const next = { ...draft, ...patch };
@@ -4576,6 +4988,7 @@ window.__ModuleLoader__.load({
           reasoningEffort: next.assistant.reasoningEffort || null,
           permission: next.permission,
           privateAccess: next.privateAccess,
+          groupAccess: next.groupAccess,
           sendMode: next.sendMode,
           sessionIdleMinutes: Number.isFinite(next.sessionIdleMinutes) ? Math.max(0, Math.round(next.sessionIdleMinutes)) : 0,
           segmentReply: next.segmentReply === true,
@@ -4597,10 +5010,27 @@ window.__ModuleLoader__.load({
             payload.mentionPolicy = Object.prototype.hasOwnProperty.call(patch, "mentionPolicy") ? patch.mentionPolicy : (mentionPolicyDraft === "always" ? "always" : "addressed");
             payload.freeChatGroups = Object.prototype.hasOwnProperty.call(patch, "freeChatGroups") ? patch.freeChatGroups : freeChatGroupsDraft;
           }
-          if (Object.prototype.hasOwnProperty.call(patch, "thinkingDisplay")) {
-            payload.thinkingDisplay = patch.thinkingDisplay;
-          }
         }
+        const filterPayload = typeof filterAccountPlatformPayload === "function" ? filterAccountPlatformPayload : (platform, patch, target) => {
+          const res = target || {};
+          if (platform === "telegram" || platform === "feishu" || platform === "lark") {
+            if (Object.prototype.hasOwnProperty.call(patch, "thinkingDisplay")) {
+              res.thinkingDisplay = patch.thinkingDisplay;
+            }
+          }
+          if (platform === "feishu" || platform === "lark") {
+            if (Object.prototype.hasOwnProperty.call(patch, "threadSessions")) {
+              res.threadSessions = patch.threadSessions;
+            }
+          }
+          if (platform === "wecom") {
+            if (Object.prototype.hasOwnProperty.call(patch, "wsUrl")) {
+              res.wsUrl = patch.wsUrl;
+            }
+          }
+          return res;
+        };
+        filterPayload(account.platform, patch, payload);
         return onSave(account.id, payload).then((ok) => {
           if (seq === saveSeq.current) setNote(ok ? "status.saved" : "error.save");
           return ok;
@@ -4641,7 +5071,10 @@ window.__ModuleLoader__.load({
           h(AccountSettingsPicker, {
             value: draft,
             onChange: applySettings,
-            thinkingDisplaySupported: account.platform === "telegram",
+            thinkingDisplaySupported: account.platform === "feishu" || account.platform === "lark",
+            threadSessionsSupported: account.platform === "feishu" || account.platform === "lark",
+            mentionTopicReplySupported: account.platform === "feishu" || account.platform === "lark",
+            skipInterimTextSupported: account.platform === "feishu" || account.platform === "lark",
             segmentReplySupported: account.segmentReplySupported !== false,
             catalog,
             permissions,
@@ -4740,6 +5173,32 @@ window.__ModuleLoader__.load({
             })(),
             h("div", { className: "ima-picker-note" }, t("account.telegramGroupPolicyNote")),
           ),
+          account.platform === "wecom" && h("div", { className: "ima-wecom-settings" },
+            h("label", { className: "ima-picker-field wide" },
+              h("span", { className: "ima-picker-label" }, t("account.wecomWsUrl")),
+              h(Input, {
+                type: "text",
+                value: wsUrlDraft,
+                placeholder: t("account.wecomWsUrlPlaceholder"),
+                "aria-label": t("account.wecomWsUrl"),
+                onChange: (event) => setWsUrlDraft(event.target.value),
+                onBlur: (event) => {
+                  const value = event.target.value.trim();
+                  if (value === (account.wsUrl || "")) return;
+                  save({ wsUrl: value }).then((ok) => {
+                    if (ok && !value) setWsUrlDraft("");
+                  });
+                },
+                onKeyDown: (event) => {
+                  if (event.key === "Enter") {
+                    event.preventDefault();
+                    event.currentTarget.blur();
+                  }
+                },
+              }),
+            ),
+            h("div", { className: "ima-picker-note" }, t("account.wecomWsUrlNote")),
+          ),
           h(CommandPermissionSettings, { value: draft.commandPermissions, onSave: commandPermissions => save({ commandPermissions }), t }),
           note && h("div", { className: note === "status.saved" ? "ima-save-note ok" : "ima-save-note" }, t(note)),
           h("div", { className: "ima-inspector-actions" },
@@ -4831,9 +5290,6 @@ window.__ModuleLoader__.load({
       return h("svg", { viewBox: "0 0 16 16", width: 16, height: 16, "aria-hidden": true, focusable: "false" },
         h("path", { fill: "currentColor", d: "M8 0a8 8 0 0 0-2.53 15.59c.4.074.547-.173.547-.385 0-.19-.007-.693-.01-1.36-2.226.484-2.695-1.073-2.695-1.073-.364-.924-.89-1.17-.89-1.17-.726-.496.055-.486.055-.486.803.056 1.225.824 1.225.824.714 1.223 1.872.87 2.328.665.072-.517.28-.87.508-1.07-1.777-.202-3.645-.888-3.645-3.956 0-.874.31-1.588.823-2.148-.083-.202-.357-1.017.078-2.12 0 0 .672-.215 2.2.82A7.65 7.65 0 0 1 8 4.8c.68.003 1.365.092 2.004.27 1.527-1.035 2.197-.82 2.197-.82.437 1.103.162 1.918.08 2.12.513.56.822 1.274.822 2.148 0 3.076-1.872 3.752-3.654 3.95.288.248.544.735.544 1.482 0 1.07-.01 1.932-.01 2.195 0 .214.144.463.55.384A8.001 8.001 0 0 0 8 0Z" }),
       );
-    }
-    function FeedbackIcon() {
-      return h(IconEditOutline, { size: 16 });
     }
 
     function SettingsPage(props) {
@@ -4949,28 +5405,30 @@ window.__ModuleLoader__.load({
       const selectedAccount = allAccounts.find((item) => item.id === settingsAccount);
 
       return h("section", { className: "ima-page ima-account-page", "aria-label": t("settings.aria") },
-        h("header", { className: "ima-head" },
-          h("div", { className: "ima-heading" },
-            h("div", { className: "ima-title-row" },
-              h("h2", { className: "ima-title" }, t("settings.title")),
-              h("div", { className: "ima-title-links" },
-                h(PrimitiveButton, {
-                  variant: "outline",
-                  size: "sm",
-                  "aria-label": t("settings.viewProject"),
-                  icon: h(GithubMark16),
-                  onClick: () => { window.open("https://github.com/MichengAI/dsh-im-connect", "_blank", "noreferrer"); }
-                }, t("settings.viewProject")),
-                h(PrimitiveButton, {
-                  variant: "outline",
-                  size: "sm",
-                  "aria-label": t("settings.feedback"),
-                  icon: h(FeedbackIcon),
-                  onClick: () => { window.open("https://github.com/MichengAI/dsh-im-connect/issues", "_blank", "noreferrer"); }
-                }, t("settings.feedback")),
+        h("div", { className: "ima-section-card" },
+          h("header", { className: "ima-head" },
+            h("div", { className: "ima-heading" },
+              h("div", { className: "ima-title-row" },
+                h("h2", { className: "ima-title" }, t("settings.title")),
+                h("div", { className: "ima-title-links" },
+                  h(Button, {
+                    variant: "outline",
+                    size: "sm",
+                    "aria-label": t("settings.viewProject"),
+                    icon: h(GithubMark16),
+                    onClick: () => { window.open("https://github.com/MichengAI/dsh-im-connect", "_blank", "noreferrer"); }
+                  }, t("settings.viewProject")),
+                  h(Button, {
+                    variant: "outline",
+                    size: "sm",
+                    "aria-label": t("settings.feedback"),
+                    icon: h(IconListPenOutline, { size: 14 }),
+                    onClick: () => { window.open("https://github.com/MichengAI/dsh-im-connect/issues", "_blank", "noreferrer"); }
+                  }, t("settings.feedback")),
+                ),
               ),
+              h("p", { className: "ima-sub" }, t("settings.description")),
             ),
-            h("p", { className: "ima-sub" }, t("settings.description")),
           ),
         ),
         error && h(NoticeBar, { type: "error", className: "ima-error" }, error),
@@ -5082,7 +5540,6 @@ window.__ModuleLoader__.load({
     // ---------------------------------------------------------------------
 
     const CHANNEL_WORKSPACE_PREFIX = "dsh-im-channel:";
-    const CHANNEL_GROUP_IDS = ["weixin", "wecom", "qq", "feishu", "lark", "dingtalk", "telegram", "discord", "slack"];
     const EMPTY_SESSION_STATE = { ids: [], byId: {}, current: null };
     const EMPTY_WORKSPACE_STATE = { items: [], archivedSessionIds: [], pinnedSessionIds: [], state: "idle", phase: "ready", error: null };
     const CHANNEL_GROUP_OPTION_ATTR = "data-ima-channel-group-option";
@@ -5198,28 +5655,54 @@ window.__ModuleLoader__.load({
     const channelSyntheticWorkspaceCache = new WeakMap();
     const channelRealWorkspaceCache = new WeakMap();
 
-    /** 只保留 /channels 分组里的会话，避免官方树出现“未分组”桶。 */
-    function channelMemberSessionState(state, memberIds) {
+    /** 只保留频道会话，并让本频道的当前草稿可打开，不改宿主原始快照。 */
+    function channelMemberSessionState(state, memberIds, draftIds) {
       const src = state || EMPTY_SESSION_STATE;
       const hit = channelSessionStateCache.get(src);
-      if (hit && hit.ids === memberIds) return hit.result;
+      if (hit && hit.ids === memberIds && hit.draftIds === draftIds) return hit.result;
       const ids = (src.ids || []).filter((id) => memberIds.has(String(id)));
-      const result = cacheFilteredSessions(src, ids);
-      channelSessionStateCache.set(src, { ids: memberIds, result });
+      const filtered = cacheFilteredSessions(src, ids);
+      let byId;
+      for (const id of ids) {
+        const row = filtered.byId?.[id];
+        if (!row?.blank || !draftIds?.has(String(id))) continue;
+        byId ??= Object.assign({}, filtered.byId);
+        byId[id] = Object.assign({}, row, { blank: false });
+      }
+      const result = byId ? Object.assign({}, filtered, { byId }) : filtered;
+      channelSessionStateCache.set(src, { ids: memberIds, draftIds, result });
       return result;
     }
 
     function channelGroupsFromSessionState(state, t) {
-      const groups = new Map(CHANNEL_GROUP_IDS.map((id) => [id, {
-        id,
-        label: channelLabel({ id }, t),
-        sessions: [],
-      }]));
+      const groups = new Map();
+      const metaMap = channelAccountMeta;
+      for (const [accountId, meta] of metaMap) {
+        groups.set(accountId, {
+          id: accountId,
+          platform: meta.platform,
+          label: meta.label || channelLabel({ id: meta.platform }, t),
+          sessions: [],
+        });
+      }
       const src = state || EMPTY_SESSION_STATE;
       for (const id of src.ids || []) {
-        const group = groups.get(channelIdOfSession(id));
+        const platform = channelIdOfSession(id);
+        if (!platform) continue;
+        const accountId = accountIdOfSession(id) || platform;
+        let group = groups.get(accountId);
+        if (!group) {
+          const meta = metaMap.get(accountId);
+          group = {
+            id: accountId,
+            platform,
+            label: (meta && meta.label) || channelLabel({ id: platform }, t),
+            sessions: [],
+          };
+          groups.set(accountId, group);
+        }
         const session = src.byId && src.byId[id];
-        if (group && session) group.sessions.push({ sessionId: id, updatedAt: session.updatedAt });
+        if (session) group.sessions.push({ sessionId: id, updatedAt: session.updatedAt });
       }
       return [...groups.values()].filter((group) => group.sessions.length > 0);
     }
@@ -5241,7 +5724,7 @@ window.__ModuleLoader__.load({
       const src = state || EMPTY_WORKSPACE_STATE;
       const key = groups.map((group) => [
         group.id,
-        channelLabel(group, t),
+        group.label || channelLabel(group, t),
         channelGroupCreatedAt(group),
         (group.sessions || []).map((session) => session.sessionId).join(","),
       ].join("\0")).join("\0\0");
@@ -5252,7 +5735,7 @@ window.__ModuleLoader__.load({
         return {
           workspaceId,
           id: workspaceId,
-          title: channelLabel(group, t),
+          title: group.label || channelLabel(group, t),
           path: "",
           sessionIds: (group.sessions || []).map((session) => session.sessionId),
           createdAt: channelGroupCreatedAt(group),
@@ -5279,13 +5762,16 @@ window.__ModuleLoader__.load({
       return result;
     }
 
-    let channelIconCssValue;
-
     /** 把 React 元素渲染成可直接注入官方 DOM 的 HTML。 */
     function channelMarkup(element) {
       if (typeof document === "undefined") return "";
-      const hasCreateRoot = typeof ReactDOM.createRoot === "function";
-      const createRoot = ReactDOM.createRoot || function createRootFallback(host) {
+      const clientCreateRoot = typeof ReactDOMClient?.createRoot === "function"
+        ? ReactDOMClient.createRoot
+        : typeof ReactDOM.createRoot === "function"
+          ? ReactDOM.createRoot
+          : undefined;
+      const hasCreateRoot = typeof clientCreateRoot === "function";
+      const createRoot = clientCreateRoot || function createRootFallback(host) {
         return {
           render(node) { if (typeof ReactDOM.render === "function") ReactDOM.render(node, host); },
           unmount() { if (typeof ReactDOM.unmountComponentAtNode === "function") ReactDOM.unmountComponentAtNode(host); },
@@ -5307,33 +5793,13 @@ window.__ModuleLoader__.load({
     }
 
     const channelLogoUrlCache = new Map();
-    /** 频道品牌标 data URL，供分组头和会话行复用。 */
+    /** 频道品牌标 data URL，供工作区图标和会话行复用。 */
     function channelLogoUrl(id) {
       if (channelLogoUrlCache.has(id)) return channelLogoUrlCache.get(id);
       const markup = channelMarkup(h(BrandMark, { id, compact: true }));
       const url = markup ? `url("data:image/svg+xml,${encodeURIComponent(markup)}")` : "";
       channelLogoUrlCache.set(id, url);
       return url;
-    }
-
-    /** 频道分组头图标：用品牌标覆盖官方文件夹图标，并保持悬停时可见。 */
-    function channelIconCss() {
-      if (channelIconCssValue !== undefined) return channelIconCssValue;
-      if (typeof document === "undefined") {
-        channelIconCssValue = "";
-        return channelIconCssValue;
-      }
-      channelIconCssValue = CHANNEL_GROUP_IDS.map((id) => {
-        const logo = channelLogoUrl(id);
-        if (!logo) return "";
-        const row = `[data-row-key="workspace:${channelWorkspaceId(id)}"]`;
-        return `.ima-channel-official ${row}>span:first-child>svg{display:none!important}`
-          + `.ima-channel-official ${row}>span:first-child{display:inline-flex!important;background:${logo} center/contain no-repeat!important}`
-          // 宿主在悬停时用 chevron 换掉文件夹；频道分组保持品牌图标可见。
-          + `.ima-channel-official ${row}:hover>span:first-child{display:inline-flex!important}`
-          + `.ima-channel-official ${row}:hover>span:nth-child(2){display:none!important}`;
-      }).join("");
-      return channelIconCssValue;
     }
 
     let channelWorkspaceIconCache = { key: "", css: "" };
@@ -5373,6 +5839,55 @@ window.__ModuleLoader__.load({
     }
 
     /**
+     * 替换菜单项内的图标与文案，兼容各种带有嵌套包装、CSS Module 类名或纯结构节点的宿主 DOM。
+     */
+    function replaceMenuItemContent(button, templateText, label, icon) {
+      const ownerDoc = button.ownerDocument || (typeof document !== "undefined" ? document : null);
+      let iconContainer = button.querySelector('[class*="itemIcon"], [class*="Icon"]');
+      if (!iconContainer && button.firstElementChild) {
+        const first = button.firstElementChild;
+        const isSvg = first.tagName && first.tagName.toLowerCase() === "svg";
+        const isImg = first.tagName && first.tagName.toLowerCase() === "img";
+        if (isSvg || isImg || button.children.length > 1) {
+          iconContainer = first;
+        }
+      }
+      const isInsideIcon = (el) => iconContainer && typeof iconContainer.contains === "function" && iconContainer.contains(el);
+      const labelContainer = button.querySelector('[class*="itemLabel"], [class*="Label"]')
+        || [...button.querySelectorAll("span, div")].find((el) => el !== iconContainer && !isInsideIcon(el) && (el.textContent || "").trim() === templateText)
+        || (button.children.length > 1 ? button.children[1] : null)
+        || (button.lastElementChild !== iconContainer ? button.lastElementChild : null);
+
+      if (icon !== undefined) {
+        if (!iconContainer && ownerDoc && typeof ownerDoc.createElement === "function") {
+          iconContainer = ownerDoc.createElement("span");
+          if (typeof iconContainer.setAttribute === "function") {
+            iconContainer.setAttribute("class", "ima-menu-item-icon");
+            iconContainer.setAttribute("aria-hidden", "true");
+          }
+          button.insertBefore(iconContainer, button.firstChild);
+        }
+        if (iconContainer) {
+          iconContainer.innerHTML = icon;
+        }
+      }
+      if (labelContainer && labelContainer !== iconContainer) {
+        labelContainer.textContent = label;
+      } else {
+        const remaining = [...button.children].filter((el) => el !== iconContainer);
+        if (remaining.length >= 1) {
+          remaining[0].textContent = label;
+        } else if (ownerDoc && typeof ownerDoc.createElement === "function") {
+          const textNode = ownerDoc.createElement("span");
+          textNode.textContent = label;
+          button.appendChild(textNode);
+        } else {
+          button.textContent = label;
+        }
+      }
+    }
+
+    /**
      * 官方视图选项菜单没有扩展位，注入第四个分组项「按频道」。
      * 只在频道页签挂载期间生效。
      */
@@ -5398,11 +5913,11 @@ window.__ModuleLoader__.load({
         button.removeAttribute("disabled");
         button.disabled = false;
         button.classList.remove("danger");
-        for (const svg of button.querySelectorAll(":scope > svg")) svg.remove();
-        const spans = button.querySelectorAll("span");
-        if (spans[0] !== undefined) spans[0].innerHTML = channelMarkup(h(IconQueueOutline, { size: 16 }));
-        if (spans[1] !== undefined) spans[1].textContent = options.label;
-        else button.textContent = options.label;
+        for (const child of [...button.children]) {
+          if (child.tagName && child.tagName.toLowerCase() === "svg") child.remove();
+        }
+        for (const check of button.querySelectorAll('[class*="check"], svg[class*="check"]')) check.remove();
+        replaceMenuItemContent(button, (first.textContent || "").trim(), options.label, channelMarkup(h(IconQueueOutline, { size: 16 })));
         if (options.checked) {
           const check = document.createElement("span");
           check.innerHTML = channelMarkup(h(IconCheckOutline, { size: 16 }));
@@ -5459,23 +5974,53 @@ window.__ModuleLoader__.load({
         }
         if (target.closest('[role="menu"]') === null) channelId = undefined;
       };
-      const hiddenItems = new Map();
+      const hiddenElements = new Map();
+      const hideElement = (el) => {
+        if (!el || typeof el.getAttribute !== "function") return;
+        if (!hiddenElements.has(el)) {
+          hiddenElements.set(el, {
+            display: el.style.display || "",
+            ariaHidden: el.getAttribute("aria-hidden"),
+          });
+        }
+        el.style.display = "none";
+        el.setAttribute("aria-hidden", "true");
+      };
+      const purgeDetached = () => {
+        for (const el of hiddenElements.keys()) {
+          if (typeof document.contains === "function" && !document.contains(el)) {
+            hiddenElements.delete(el);
+          }
+        }
+      };
       const hideOthers = (menu, ours) => {
+        purgeDetached();
         for (const item of menu.querySelectorAll('button[role="menuitem"]')) {
           if (ours.has(item)) continue;
-          if (!hiddenItems.has(item)) {
-            hiddenItems.set(item, {
-              display: item.style.display,
-              ariaHidden: item.getAttribute("aria-hidden"),
-            });
+          hideElement(item);
+          const wrapper = item.parentElement;
+          if (wrapper && wrapper !== menu && wrapper.parentElement === menu) {
+            let containsOurs = false;
+            for (const o of ours) {
+              if (typeof wrapper.contains === "function" && wrapper.contains(o)) {
+                containsOurs = true;
+                break;
+              }
+            }
+            if (!containsOurs) hideElement(wrapper);
           }
-          item.style.display = "none";
-          item.setAttribute("aria-hidden", "true");
+        }
+        for (const sep of menu.querySelectorAll('[role="separator"], hr, [class*="separator"], [class*="divider"]')) {
+          hideElement(sep);
         }
       };
       const inject = (menu) => {
         if (channelId === undefined || performance.now() - rememberedAt > 2000) return;
-        if (menu.querySelector(`[${CHANNEL_GROUP_MENU_ATTR}="true"]`) !== null) return;
+        const existing = menu.querySelector(`button[${CHANNEL_GROUP_MENU_ATTR}="true"]`);
+        if (existing !== null) {
+          hideOthers(menu, new Set([existing]));
+          return;
+        }
         const items = [...menu.querySelectorAll('button[role="menuitem"]')];
         if (items.length === 0) return;
         const menuText = items.map((item) => item.textContent || "").join(" ");
@@ -5495,15 +6040,15 @@ window.__ModuleLoader__.load({
           button.removeAttribute(CHANNEL_GROUP_MENU_ATTR);
           button.removeAttribute("aria-disabled");
           button.removeAttribute("disabled");
+          button.removeAttribute("aria-keyshortcuts");
+          button.removeAttribute("aria-describedby");
           button.disabled = false;
           button.style.opacity = "";
           button.style.cursor = "";
           button.classList.remove("danger");
           button.setAttribute(CHANNEL_GROUP_MENU_ATTR, "true");
-          const spans = button.querySelectorAll("span");
-          if (spans[0] !== undefined) spans[0].innerHTML = icon;
-          if (spans[1] !== undefined) spans[1].textContent = label;
-          else button.textContent = label;
+          for (const extra of button.querySelectorAll('[class*="check"], [class*="shortcut"]')) extra.remove();
+          replaceMenuItemContent(button, (template.textContent || "").trim(), label, icon);
           let fired = false;
           const activate = (event) => {
             if (fired) return;
@@ -5544,12 +6089,12 @@ window.__ModuleLoader__.load({
         observer.disconnect();
         document.removeEventListener("pointerdown", remember, true);
         document.removeEventListener("click", remember, true);
-        for (const [item, previous] of hiddenItems) {
-          item.style.display = previous.display;
-          if (previous.ariaHidden === null) item.removeAttribute("aria-hidden");
-          else item.setAttribute("aria-hidden", previous.ariaHidden);
+        for (const [el, previous] of hiddenElements) {
+          el.style.display = previous.display;
+          if (previous.ariaHidden === null) el.removeAttribute("aria-hidden");
+          else el.setAttribute("aria-hidden", previous.ariaHidden);
         }
-        hiddenItems.clear();
+        hiddenElements.clear();
         for (const item of document.querySelectorAll(`[${CHANNEL_GROUP_MENU_ATTR}="true"]`)) item.parentElement?.remove();
       };
     }
@@ -5604,17 +6149,12 @@ window.__ModuleLoader__.load({
       const groups = useMemo(() => channelGroupsFromSessionState(sessionSource, t), [membershipRevision, sessionSource, t]);
       const groupsRef = useRef(groups);
       groupsRef.current = groups;
-      const [channelIcons, setChannelIcons] = useState("");
       const [workspaceIcons, setWorkspaceIcons] = useState("");
       const open = props.openSession || hostProps.open || hostProps.openSession;
       const openChannelSettings = props.openChannelSettings || hostProps.openChannelSettings;
       const openImSettings = props.openImSettings || hostProps.openImSettings || (() => openImSettingsPage(t));
 
       useEffect(() => { ensureStyle(); }, []);
-
-      useEffect(() => {
-        if (groupBy === "channel" && channelIcons === "") setChannelIcons(channelIconCss());
-      }, [channelIcons, groupBy]);
 
       const memberKey = groups.map((group) => group.id + ":" + (group.sessions || []).map((session) => session.sessionId).join(",")).join("|");
       const memberIds = useMemo(() => {
@@ -5625,10 +6165,11 @@ window.__ModuleLoader__.load({
         return ids;
       }, [memberKey]);
 
+      const draftIds = channelDraftIds;
       const useChannelSessions = useCallback((selector, equals) => {
         if (typeof rawUseSessions !== "function") return selector(EMPTY_SESSION_STATE);
-        return rawUseSessions((state) => selector(channelMemberSessionState(state, memberIds)), equals);
-      }, [memberIds, rawUseSessions]);
+        return rawUseSessions((state) => selector(channelMemberSessionState(state, memberIds, draftIds)), equals);
+      }, [memberIds, draftIds, rawUseSessions]);
 
       const useChannelWorkspaces = useCallback((selector, equals) => {
         if (typeof rawUseWorkspaces !== "function") return selector(EMPTY_WORKSPACE_STATE);
@@ -5683,7 +6224,11 @@ window.__ModuleLoader__.load({
         resolve: (channelId) => groupsRef.current.find((group) => group.id === channelId),
         onSettings: (group) => {
           if (typeof openChannelSettings === "function") {
-            openChannelSettings({ channelId: group.id, name: channelLabel(group, t) });
+            openChannelSettings({
+              channelId: group.platform || group.id,
+              accountId: group.accountId || group.id,
+              name: group.label || channelLabel(group, t),
+            });
             return;
           }
           openImSettings();
@@ -5751,7 +6296,6 @@ window.__ModuleLoader__.load({
 
       return h(React.Fragment, null,
         h("div", { className: "ima-channel-official", "data-mode": groupBy },
-          groupBy === "channel" && channelIcons !== "" && h("style", null, channelIcons),
           groupBy !== "channel" && workspaceIcons !== "" && h("style", null, workspaceIcons),
           // 宿主列表失败时 phase 仍停在 pending，没有横幅就是整页空白。
           groupsError && h("div", { className: "ima-channel-error", role: "alert" }, t("error.load")),
@@ -6102,6 +6646,8 @@ window.__ModuleLoader__.load({
     function pickOfficialWorkspaces(ctx) {
       const read = ctx.slots.entriesOfSlot || ctx.slots.entries;
       const entries = (read && read.call(ctx.slots, "sidebar.workspaces")) || [];
+      const active = entries.find((item) => item && item.component);
+      if (active && isWrappedWorkspaceComponent(active.component)) return null;
       for (const item of entries) {
         if (!item || !item.component) continue;
         if (isWrappedWorkspaceComponent(item.component)) continue;
@@ -6565,7 +7111,7 @@ window.__ModuleLoader__.load({
       });
       ctx.effect(() => () => sidebarController.destroy(), "im-connect: sidebar entry");
       const subscribeLocale = (listener) => ctx.locale.subscribe(listener);
-      const localeSnapshot = () => ctx.locale.getSnapshot();
+      const localeSnapshot = () => (typeof ctx.locale?.getSnapshot === "function" ? ctx.locale.getSnapshot() : (ctx.locale?.snapshot ?? {}));
       const openChannelSettings = (request) => {
         const next = parseChannelSettingsRequest(request);
         if (!next) return;
@@ -6919,6 +7465,22 @@ window.__ModuleLoader__.load({
         let stopInsertedTabLocale = () => {};
         let insertedTabRegistry = null;
         let syncing = false;
+        const globalStore = typeof window !== "undefined" ? window : globalThis;
+        const SIDEBAR_OWNER_KEY = "__dshImConnectSidebarOwner__";
+        const instanceId = { id: "im-" + Math.random().toString(36).slice(2) };
+        let warnedDuplicate = false;
+        const isDuplicateOwner = () => {
+          const owner = globalStore[SIDEBAR_OWNER_KEY];
+          return !!(owner && owner !== instanceId);
+        };
+        const claimOwnership = () => {
+          globalStore[SIDEBAR_OWNER_KEY] = instanceId;
+        };
+        const releaseOwnership = () => {
+          if (globalStore[SIDEBAR_OWNER_KEY] === instanceId) {
+            delete globalStore[SIDEBAR_OWNER_KEY];
+          }
+        };
         // 与定时插件共享通知，补足直接替换 component 不触发宿主插槽通知的情况。
         const notifyPeers = () => { queueMicrotask(() => window.dispatchEvent(new Event("dsh-native-sidebar-change"))); };
         const clearFilter = () => {
@@ -6992,6 +7554,7 @@ window.__ModuleLoader__.load({
         };
         const unwrap = () => {
           clearInsertedTab();
+          releaseOwnership();
           clearFilter();
           activeFilterRegistry = null;
           if (wrappedEntry) {
@@ -7053,6 +7616,13 @@ window.__ModuleLoader__.load({
         };
         const sync = () => {
           if (syncing) return;
+          if (isDuplicateOwner()) {
+            if (!warnedDuplicate) {
+              warnedDuplicate = true;
+              console.warn("[dsh-im-connect] 检测到同模块已有活跃的侧栏实例，跳过重复包装与页签注入");
+            }
+            return;
+          }
           syncing = true;
           try {
             const combo = hasDshCodexUiSidebar(ctx);
@@ -7067,12 +7637,37 @@ window.__ModuleLoader__.load({
             if (!occupant) { clearInsertedTab(); return; }
             if (insertedTabRegistry && findNativeTabRegistry(occupant) !== insertedTabRegistry) clearInsertedTab();
             if (occupant && (occupant.component.__dshNativeTabHost || occupant.component.__dshNativeTabWrapped || occupant.component.__dshAutomationWrapped || findNativeTabRegistry(occupant))) {
+              claimOwnership();
               insertChannelTab(occupant);
               return;
             }
             const official = pickOfficialWorkspaces(ctx);
             if (!official) return;
-            originalComp = official.component;
+            const resolveRealOfficialTree = (comp) => {
+              const seen = new Set();
+              let current = comp;
+              while (current !== undefined && current !== null && !seen.has(current)) {
+                seen.add(current);
+                const flags = current;
+                const next = flags.__dshNativeTabOriginal || flags.__dshAutomationOriginal || flags.__imConnectOriginal;
+                if (next !== undefined && next !== current) {
+                  current = next;
+                  continue;
+                }
+                if (flags.__dshNativeTabWrapped === true || flags.__dshAutomationWrapped === true || flags.__imConnectWrapped === true) {
+                  return null;
+                }
+                return current;
+              }
+              return null;
+            };
+            const resolvedComp = resolveRealOfficialTree(official.component);
+            if (!resolvedComp) {
+              console.warn("[dsh-im-connect] 目标条目已被包裹且无法解析原始底层组件，放弃包裹以防嵌套");
+              return;
+            }
+            originalComp = resolvedComp;
+            claimOwnership();
             const registry = createNativeTabRegistry(originalComp);
             ownedRegistry = registry;
             removeInsertedOpener = installSessionOpener(registry);
@@ -7118,6 +7713,7 @@ window.__ModuleLoader__.load({
           unsubSidebar();
           window.removeEventListener("dsh-native-sidebar-change", sync);
           unwrap();
+          releaseOwnership();
         };
       });
     }
@@ -7126,6 +7722,13 @@ window.__ModuleLoader__.load({
     exports.inject = inject;
     exports.resolveApiUrl = resolveApiUrl;
     exports.setupSidebarEntry = setupSidebarEntry;
+    exports.resolveThreadSessionsSelect = resolveThreadSessionsSelect;
+    exports.threadSessionsPatch = threadSessionsPatch;
+    exports.resolveMentionTopicReplySelect = resolveMentionTopicReplySelect;
+    exports.mentionTopicReplyPatch = mentionTopicReplyPatch;
+    exports.resolveSkipInterimTextSelect = resolveSkipInterimTextSelect;
+    exports.skipInterimTextPatch = skipInterimTextPatch;
+    exports.filterAccountPlatformPayload = filterAccountPlatformPayload;
     return module.exports;
   },
 });

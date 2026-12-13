@@ -40,7 +40,7 @@ Chaque message entrant est authentifié avant le traitement des commandes ou l'a
 | Cas d'usage | Comportement |
 |---|---|
 | Groupe sans mention (@) du bot | Message ignoré sans réponse ni notification d'approbation ; mentionner d'autres membres ne déclenche rien |
-| Groupe avec mention explicite (@) du bot | Aucune liaison préalable requise : tout participant peut assigner une tâche |
+| Groupe répondant aux règles de déclenchement | Par défaut, l'accès au groupe autorise tous les membres ; configurable en « Utilisateurs approuvés uniquement » ou « Désactivé ». Les messages non autorisés sont ignorés silencieusement |
 | Message privé de l'utilisateur ayant scanné le QR | Les utilisateurs de WeChat, Feishu, Lark et QQ ayant scanné le QR code sont automatiquement ajoutés à la liste blanche |
 | Message privé d'autres utilisateurs | Placé en file d'attente d'approbation dans les paramètres jusqu'à validation par un administrateur |
 | Message privé après liaison QR sans identité transmise | Les liaisons QR de DingTalk et WeCom ne renvoient que les accès bot ; une validation dans les paramètres reste nécessaire |
@@ -69,9 +69,9 @@ Chaque message entrant est authentifié avant le traitement des commandes ou l'a
 | **🐦 Feishu** | QR Code / Manuel | Long Polling / Événements | Open API / Messages interactifs |
 | **🌐 Lark** | QR Code / Manuel | Long Polling / Événements | Open API / Messages interactifs |
 | **💬 WeChat** | QR Code | Scrutation officielle | Protocole de synchronisation natif |
-| **🏢 WeCom** | QR Code / Manuel | Rappel interne | Webhook / Messages enrichis |
+| **🏢 WeCom** | QR Code / Manuel / URL WebSocket | Rappel interne | Webhook / Messages enrichis / Déploiement privé |
 | **🐧 QQ** | QR Code / Manuel | WebSocket officiel / Webhook | OpenAPI / Markdown enrichi |
-| **✈️ Telegram** | Jeton de bot | Long Polling (getUpdates) | Telegram Bot API / Citations repliables |
+| **✈️ Telegram** | Jeton de bot | Long Polling (getUpdates) | Telegram Bot API |
 | **🎮 Discord** | Jeton de bot | Passerelle WebSocket | API REST |
 | **💬 Slack** | Bot Token & App Token | Socket Mode WebSocket | Web API / Block Kit |
 
@@ -101,7 +101,22 @@ Gérée depuis le panneau **Extensions → @michengai/dsh-im-connect** :
 
 ### 4. Affichage repliable de la réflexion (`thinkingDisplay`)
 - **Défaut** : Désactivé (`off`)
-- **Fonction** : Transmet le cheminement de pensée du modèle sous forme de bloc de citation repliable Telegram (`<blockquote expandable>`).
+- **Fonction** : Transmet le cheminement de pensée du modèle sous forme de bulle native ou de carte repliable Feishu/Lark (Telegram ne prend plus en charge l'affichage replié de la réflexion, conservant l'indicateur d'état habituel et les réponses).
+
+### 5. Isolation des sessions de fil Feishu (`threadSessions`)
+- **Défaut** : Désactivé (`false`)
+- **Fonction** : Lorsqu'activé, les fils de réponse (threads) dans les groupes Feishu conservent des sessions et contextes indépendants basés sur l'ID du message racine. Par défaut, tous les fils partagent le contexte du groupe.
+
+### 6. URL WebSocket personnalisée WeCom (`wsUrl`)
+- **Défaut** : URL officielle (`wss://openws.work.weixin.qq.com`)
+- **Fonction** : Permet de configurer une URL WebSocket personnalisée pour les déploiements sur site ou privés. Laissez vide pour utiliser l'adresse officielle par défaut.
+- **Configuration dans l'interface** : Saisissez l'URL dans le formulaire de saisie manuelle lors de l'ajout d'un compte, ou modifiez-la à tout moment dans le panneau de détails du compte. La reconnexion est automatique lors de l'enregistrement.
+- **Exemple** (configuration de compte) :
+  ```json
+  {
+    "wsUrl": "wss://custom.wecom.internal/ws"
+  }
+  ```
 
 ## Utilisation et commandes
 
@@ -118,6 +133,20 @@ Ouvrez **Paramètres → Assistant IM**, cliquez sur **Ajouter un compte** et co
 | Modèle et raisonnement | `/models`, `/model <nom>`, `/reasoning [niveau]` | Ajuste dynamiquement le modèle |
 | Gestion des sessions | `/sessions`, `/session <numéro/ID>`, `/rename <titre>`, `/fork` | Liste, bascule, renomme ou duplique une session |
 | Récupération des envois | `/delivery`, `/delivery retry <ID>` | Réexpédie les messages interrompus |
+| Isolation de fil | À activer dans les paramètres du compte Feishu / Lark | Isole les fils de réponse dans des contextes distincts (désactivé par défaut) |
+| Réponse silencieuse | `NO_REPLY` ou `<<<NO_REPLY>>>` dans la sortie du modèle | Termine le tour en silence sans cartes d'avertissement inutiles |
+
+### Fils de discussion Feishu et cartes interactives
+
+- **Réponses précises dans les fils** : Utilise précisément l'API `reply` de Feishu ciblant l'ID du message racine, évitant que les messages ne retombent dans le fil général du groupe.
+- **Extraction des cartes** : Extrait le texte et les boutons des cartes interactives Feishu avec troncature sécurisée automatique.
+- **Rappels des boutons dans les fils** : Les clics sur les boutons de carte interactive au sein d'un fil conservent le contexte d'origine pour les approbations et sélections.
+
+### Protocole de réponse silencieuse (`NO_REPLY`)
+
+Lorsque l'agent décide qu'aucune réponse visible n'est nécessaire pour l'utilisateur :
+- Le modèle émet `NO_REPLY` ou `<<<NO_REPLY>>>`.
+- La passerelle supprime totalement les cartes d'avertissement (« Traitement terminé sans résultat »).
 
 ### Titrage automatique des sujets Telegram
 

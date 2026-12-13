@@ -8,6 +8,7 @@ import { randomUUID } from 'node:crypto'
 import type { ChannelAdapter, ImMessage } from './types.js'
 import { commandNavigation, extensionHelp, extensionNavigation, extensionReply, modelChoiceButtonText, oneLine, related, sessionChoiceButtonText, workspaceChoiceButtonText } from './command-replies.js'
 import { readSessionHistory } from './session-history.js'
+import { isArchivedSession } from './session-archive.js'
 import type { SessionRouter } from './router.js'
 
 const modelDefaultHint = () => replyText('与 Chat 一致，此操作也会尝试保存后续 Chat 新会话的默认模型选择；已有其他会话不会主动修改。')
@@ -23,6 +24,11 @@ interface Selection { provider: string; model: string; reasoningEffort?: string 
 interface Model { id: string; name: string; reasoning?: { efforts: Array<{ id: string; name: string }>; defaultEffort?: string } }
 interface Catalog { default: Selection; groups: Array<{ id: string; models: Model[] }> }
 interface Row { sessionId: string; cwd?: string; running?: boolean; origin?: string; projections?: { values?: { title?: string } } }
+
+/** IM /sessions 与 /menu sessions 可接续的普通会话：保留无 origin 与 0.3.0+ 的 rewind 普通子会话，排除 subagent/side 等附属会话。 */
+function isSelectableSession(row: Row): boolean {
+  return !row.origin || row.origin === 'rewind'
+}
 interface Workspace { workspaceId: string; title?: string; path: string; sessionIds: string[] }
 interface HistoryEvent { type: string; data?: { message?: { role?: string; content?: Array<{ type: string; text?: string }> }; content?: Array<{ type: string; text?: string }>; source?: { kind?: string } } }
 interface Snapshot { projections?: { values?: { agentPreset?: string | null; permissions?: { currentValue: string; options?: Array<{ value: string; name: string }> }; goal?: { goal: { phase: string } } | null; modelSelection?: { next?: Selection; lastUsed?: Selection } } }; records: Array<{ type: string; event?: HistoryEvent }> }
@@ -97,6 +103,14 @@ export class ChatCommands {
   private async presets(): Promise<Preset[]> {
     const listed = await this.call<{ presets?: Preset[] }>('agentPresets', 'remoteExportList')
     return listed?.presets ?? []
+  }
+
+  private async modelCatalog(): Promise<Catalog> {
+    const modelController = this.host.get('modelController') as Record<string, unknown> | undefined
+    if (modelController && typeof modelController.catalog === 'function') {
+      return this.call<Catalog>('modelController', 'catalog')
+    }
+    return this.call<Catalog>('sessionController', 'modelCatalog')
   }
 
   private permissionLabel(permissions: { currentValue: string; options?: Array<{ value: string; name: string }> }): string {
@@ -258,7 +272,7 @@ export class ChatCommands {
         const rows = await this.listSessions(signal)
         const workspaces = await this.workspaces(signal)
         // 会话按钮是「短hash 名称」：hash 用来认会话，名称用来认在聊什么；一行一个才放得下。
-        choices = rows.filter(row => !row.origin && !row.running && row.sessionId !== current?.sessionId && !workspaces.archivedSessionIds.includes(row.sessionId)
+        choices = rows.filter(row => isSelectableSession(row) && !row.running && row.sessionId !== current?.sessionId && !workspaces.archivedSessionIds.includes(row.sessionId)
           && !this.router.isBoundElsewhere?.(row.sessionId, channel.id, kind, msg.chatId)).map(row => ({ label: oneLine(row.projections?.values?.title || row.sessionId), value: `/session ${row.sessionId}`, buttonText: sessionChoiceButtonText(row.sessionId, row.projections?.values?.title), columns: 1 }))
         // 取消接入所有会话/工作区：放在会话列表末尾，和「选哪个会话」是同一个决策。
         if (current && !this.router.isDisconnected(channel.id, kind, msg.chatId)) choices.push({ label: replyText('断开接入'), value: '/disconnect', columns: 1 })
@@ -267,7 +281,7 @@ export class ChatCommands {
         choices = (await this.workspaces(signal)).items.map(item => ({ label: oneLine(item.title ? `${item.title} · ${item.path}` : item.path), value: `/workspace ${item.path}`, buttonText: workspaceChoiceButtonText(item.title, item.path, menuIdMax(channel)), columns: 1 }))
       } else if (section === 'reasoning') {
         const sessionId = requireCurrent()
-        const catalog = await this.call<Catalog>('sessionController', 'modelCatalog')
+        const catalog = await this.modelCatalog()
         const selected = (await this.snapshot(sessionId, signal)).projections?.values?.modelSelection?.next || catalog.default
         const model = selected ? catalog.groups?.find(group => group.id === selected.provider)?.models?.find(item => item.id === selected.model) : undefined
         const efforts = model?.reasoning?.efforts || []
@@ -281,7 +295,7 @@ export class ChatCommands {
         choices.push({ label: replyText('跟随默认预设'), value: '/preset --default', columns: 1 })
       } else if (section === 'models') {
         requireCurrent()
-        const catalog = await this.call<Catalog>('sessionController', 'modelCatalog')
+        const catalog = await this.modelCatalog()
         // 模型按钮是「provider/model 名称」，不写 /model 前缀；过长时省略中间，两头都留着。
         choices = (catalog?.groups ?? []).flatMap(group => (group.models ?? []).map(model => ({ label: oneLine(`${model.name} (${group.id})`), value: `/model ${group.id}/${model.id}`, buttonText: modelChoiceButtonText(group.id, model.id, model.name, menuIdMax(channel)), columns: 1 })))
       } else {
@@ -379,7 +393,7 @@ export class ChatCommands {
     if (command === 'sessions' || command === 'sessionlist') {
       const page = input ? Number(input) : 1
       if (!Number.isInteger(page) || page < 1) throw new Error(replyText('用法：/sessions [页码]'))
-      const rows = (await this.listSessions(signal)).filter((row) => !row.origin)
+      const rows = (await this.listSessions(signal)).filter(isSelectableSession)
       this.remember(scope + ':sessions', rows.map((row) => row.sessionId))
       if (!rows.length) return replyText('暂无可接续会话。') + related(replyText('直接发送消息，或 /new 开始聊天'))
       const pages = Math.ceil(rows.length / 10)
@@ -403,7 +417,7 @@ export class ChatCommands {
       }
       const id = this.resolve(scope + ':sessions', input)
       const rows = await this.listSessions(signal)
-      const row = rows.find((item) => item.sessionId === id && !item.origin)
+      const row = rows.find((item) => item.sessionId === id && isSelectableSession(item))
       if (!row) throw new Error(replyText('会话不存在或不是可接入的普通会话。'))
       const workspace = await this.workspaces(signal)
       if (workspace.archivedSessionIds.includes(id)) throw new Error(replyText('请先在 Chat 恢复该归档会话。'))
@@ -502,7 +516,7 @@ export class ChatCommands {
           workspace.path) + related(replyText('查看配置：/status'), replyText('切回旧会话：/sessions'))
     }
     if (command === 'models') {
-      const catalog = await this.call<Catalog>('sessionController', 'modelCatalog')
+      const catalog = await this.modelCatalog()
       const models = (catalog?.groups ?? []).flatMap((group) => (group.models ?? []).map((model) => ({ id: `${group.id}/${model.id}`, name: model.name })))
       let selected: Selection | undefined
       if (current) {
@@ -645,6 +659,10 @@ export class ChatCommands {
     }
     if (command === 'steer') {
       if (!input) throw new Error(replyText('请填写补充要求。例如：/steer 只修改登录页面，保留现有配色\n查看状态：/status'))
+      // 归档（含被回退替代）的会话提交后只会得到一个没有正文的 blocked 回合，先给出可操作提示。
+      if (isArchivedSession(this.host, sessionId))
+        return replyText('当前会话已归档或被回退替代，补充指令没有提交。请发送 /sessions 选择其他会话，或发送 /new 开始新会话；也可以在网页恢复该会话后重试。')
+          + related(replyText('切换会话：/sessions'), replyText('重新开始：/new'))
       this.onSession(sessionId, msg)
       await this.call('sessionController', 'prompt', { sessionId, requestId: randomUUID(), mode: 'steer', content: [{ type: 'text', text: input }] }, signal)
       return replyText('补充指令已提交。\n{0}', oneLine(input)) + related(replyText('查看状态：/status'), replyText('请求停止：/stop'))
@@ -687,7 +705,7 @@ export class ChatCommands {
       }
     }
     if (command === 'model' || command === 'reasoning' || command === 'reasonings' || command === 'reasoninglist') {
-      const catalog = await this.call<Catalog>('sessionController', 'modelCatalog')
+      const catalog = await this.modelCatalog()
       const snapshot = await this.snapshot(sessionId, signal)
       const selected = snapshot.projections?.values?.modelSelection?.next || catalog?.default
       if (!selected?.provider || !selected.model) throw new Error(replyText('模型：暂时无法读取'))

@@ -221,7 +221,7 @@ function makeEngine(t, notify = {}) {
   const engine = new ImEngine(
     ctx, store, new SeenStore(join(dir, 'seen.json')),
     { cwd: dir, provider: 'p', model: 'm', agentPreset: '', mergeTimeoutSecs: 1, permissionPreset: '' },
-    () => {}, undefined, undefined, undefined, undefined, undefined, [0], undefined,
+    () => {}, undefined, undefined, undefined, undefined, undefined, [0], undefined, undefined,
     {
       resolveTarget: () => ({ target: { channelId: 'qq_1', chatId: 'owner-1', kind: 'dm' }, channel: channel() }),
       detailFile: join(dir, 'notify-detail.json'),

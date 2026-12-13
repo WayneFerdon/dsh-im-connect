@@ -43,6 +43,7 @@ export declare class ChoiceStore {
     private close;
     private retire;
     private key;
+    private matchesKey;
     clear(channel?: string): void;
     show(channel: ChannelAdapter, msg: ImMessage, text: string, choices: Choice[], session?: string, valid?: () => boolean, hint?: string, allowNumber?: boolean): Promise<string>;
     /** 这张卡片属于哪个会话：按钮回调可能落在一个没有绑定的聊天里（通知路径）。 */

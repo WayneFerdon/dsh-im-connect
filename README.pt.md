@@ -40,7 +40,7 @@ As mensagens recebidas são verificadas pelo remetente antes do processamento de
 | Caso de uso | Comportamento |
 |---|---|
 | Grupo sem menção (@) ao bot | Ignorado; nenhuma resposta ou solicitação de aprovação é gerada |
-| Grupo com menção explícita (@) ao bot | Sem necessidade de vinculação prévia: qualquer participante pode enviar tarefas |
+| Grupo que atende às regras de acionamento | O acesso em grupo por padrão permite todos os membros; configurável para «Apenas usuários aprovados» ou «Desativado». Mensagens não autorizadas são ignoradas silenciosamente |
 | Mensagem direta de quem escaneou o QR | Usuários de WeChat, Feishu, Lark e QQ que escanearam o QR code entram automaticamente na lista de permissões |
 | Mensagem direta de outros usuários | Entra na lista de espera das configurações até aprovação por um administrador |
 | Mensagem direta após QR sem identificação | A vinculação rápida do DingTalk e WeCom retorna apenas credenciais do bot; aprovação em configurações necessária |
@@ -69,9 +69,9 @@ As mensagens recebidas são verificadas pelo remetente antes do processamento de
 | **🐦 Feishu** | QR Code / Manual | Long Polling / Eventos | Open API / Cartões interativos |
 | **🌐 Lark** | QR Code / Manual | Long Polling / Eventos | Open API / Cartões interativos |
 | **💬 WeChat** | QR Code | Sondagem oficial sincronizada | Protocolo de sincronização nativo |
-| **🏢 WeCom** | QR Code / Manual | Callback interno | Webhook / Cartões formatados |
+| **🏢 WeCom** | QR Code / Manual / URL do WebSocket | Callback interno | Webhook / Cartões formatados / Suporte On-Premise |
 | **🐧 QQ** | QR Code / Manual | WebSocket oficial / Webhook | OpenAPI / Markdown avançado |
-| **✈️ Telegram** | Token de Bot | Long Polling (getUpdates) | Telegram Bot API / Citações expansíveis |
+| **✈️ Telegram** | Token de Bot | Long Polling (getUpdates) | Telegram Bot API |
 | **🎮 Discord** | Token de Bot | Gateway WebSocket | REST API |
 | **💬 Slack** | Bot Token & App Token | Socket Mode WebSocket | Web API / Block Kit |
 
@@ -101,7 +101,22 @@ Acessível no painel em **Plugins → @michengai/dsh-im-connect**:
 
 ### 4. Bloco recolhível de raciocínio (`thinkingDisplay`)
 - **Padrão**: Desativado (`off`)
-- **Função**: Envia a cadeia de pensamento no Telegram dentro de uma citação expansível (`<blockquote expandable>`).
+- **Função**: Envia a cadeia de pensamento no Feishu/Lark (processo nativo de pensamento ou cartão recolhível em tópicos; o Telegram não suporta mais o pensamento recolhível, mantendo as linhas de status e respostas habituais).
+
+### 5. Isolamento de sessões de tópicos no Feishu (`threadSessions`)
+- **Padrão**: Desativado (`false`)
+- **Função**: Quando ativado, os tópicos de resposta em grupos do Feishu mantêm sessões e contextos isolados baseados no ID da mensagem raiz. Por padrão, todos os tópicos compartilham o contexto do grupo.
+
+### 6. URL personalizada de WebSocket no WeCom (`wsUrl`)
+- **Padrão**: URL oficial (`wss://openws.work.weixin.qq.com`)
+- **Função**: Permite configurar uma URL personalizada de WebSocket para implantações locais ou privadas. Deixe em branco para usar o endereço padrão oficial.
+- **Configuração na interface**: Insira a URL no formulário manual ao adicionar uma conta ou edite-a a qualquer momento nos detalhes da conta. As alterações reconectam automaticamente ao salvar.
+- **Exemplo** (configuração de conta):
+  ```json
+  {
+    "wsUrl": "wss://custom.wecom.internal/ws"
+  }
+  ```
 
 ## Uso e comandos
 
@@ -118,6 +133,20 @@ Abra **Configurações → Assistente IM**, clique em **Adicionar conta** e conf
 | Modelo e raciocínio | `/models`, `/model <nome>`, `/reasoning [nível]` | Ajusta o modelo dinamicamente |
 | Gerenciar sessões | `/sessions`, `/session <número/ID>`, `/rename <título>`, `/fork` | Lista, alterna, renomeia ou duplica sessões |
 | Recuperação de envio | `/delivery`, `/delivery retry <ID>` | Reenvia mensagens interrompidas |
+| Isolamento de tópicos | Ativar nas configurações da conta Feishu / Lark | Mantém os tópicos de resposta em contextos isolados (padrão: desativado) |
+| Resposta silenciosa | `NO_REPLY` ou `<<<NO_REPLY>>>` na saída do modelo | Finaliza o turno silenciosamente sem cartões de aviso |
+
+### Tópicos do Feishu e cartões interativos
+
+- **Respostas precisas em tópicos**: Utiliza com precisão a API `reply` do Feishu direcionada ao ID da mensagem raiz, evitando que as mensagens caiam no chat principal.
+- **Extração de cartões**: Extrai texto e botões de cartões interativos do Feishu com truncamento seguro automático.
+- **Retorno de botões em tópicos**: Os cliques em botões de cartões interativos dentro de um tópico preservam o contexto original para aprovações e seleções.
+
+### Protocolo de resposta silenciosa (`NO_REPLY`)
+
+Quando o agente decide que nenhuma resposta visível ao usuário é necessária:
+- O modelo emite `NO_REPLY` ou `<<<NO_REPLY>>>`.
+- O gateway suprime totalmente os cartões de aviso ("Processamento concluído sem resultado").
 
 ### Nomenclatura automática de tópicos no Telegram
 

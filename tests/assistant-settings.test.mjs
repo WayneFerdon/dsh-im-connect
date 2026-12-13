@@ -23,7 +23,7 @@ test('初始化期间卸载后不得恢复会话或访问失效服务', async t 
 test('DSH 子包依赖声明与客户端和服务端实际使用保持一致', () => {
   const manifest = JSON.parse(readFileSync(new URL('../package.json', import.meta.url), 'utf8'))
   assert.equal(manifest.engines?.node, '^22.19.0 || >=24.0.0')
-  assert.equal(manifest.engines?.dsh, '>=0.2.0-rc.1 <0.3.0-0')
+  assert.equal(manifest.engines?.dsh, '>=0.2.2-rc.1 <0.4.0-0')
   assert.equal(manifest.packageManager, 'pnpm@11.22.0')
   const dshPackages = [
     '@deepseek-ai/dsh-agent',
@@ -33,12 +33,14 @@ test('DSH 子包依赖声明与客户端和服务端实际使用保持一致', (
     '@deepseek-ai/dsh-client-ui-slots',
     '@deepseek-ai/dsh-host-webserver',
   ]
-  const hostUnion = '>=0.2.0-rc.1 <0.3.0-0'
+  const hostUnion = '>=0.2.2-rc.1 <0.4.0-0'
   for (const packageName of dshPackages) {
     assert.equal(manifest.peerDependencies[packageName], hostUnion)
-    assert.equal(manifest.devDependencies[packageName], '0.2.2-rc.1')
+    assert.equal(manifest.devDependencies[packageName], '0.3.0-rc.1')
   }
-  assert.equal(manifest.devDependencies['@deepseek-ai/cordis'], '4.1.0')
+  assert.equal(manifest.devDependencies['@deepseek-ai/cordis'], '4.2.0')
+  assert.equal(manifest.devDependencies['@deepseek-ai/schemastery'], '3.20.0')
+  assert.equal(manifest.peerDependencies.react, '^18.2.0 || ^19.0.0')
   assert.equal(
     manifest.peerDependencies['@deepseek-ai/dsh-client-runtime'],
     undefined,
@@ -50,15 +52,37 @@ test('DSH 子包依赖声明与客户端和服务端实际使用保持一致', (
   assert.equal(manifest.devDependencies['react-dom'], '^18.3.1')
 })
 
-test('client.js 依赖的宿主模块必须在 dsh.client.inject 中声明', () => {
-  // ModuleLoader 只解析 manifest 声明的宿主模块。漏声明时 require 会走 catch 返回 {}，
-  // 组件拿到 undefined 类型后在渲染期直接崩溃（primitives 就是这样漏掉的）。
+test('client.js 依赖的宿主动态模块必须在 dsh.client.inject 中完整声明', () => {
+  // 宿主前端 baseline 内置模块（如 primitives、slots）由前端 bootstrap 加载，本插件不再冗余注入；
+  // 其余在 client.js 中显式 require 的动态宿主包，必须在 dsh.client.inject 中声明以保障加载顺序。
   const manifest = JSON.parse(readFileSync(new URL('../package.json', import.meta.url), 'utf8'))
   const client = readFileSync(new URL('../client.js', import.meta.url), 'utf8')
   const injected = new Set(manifest.dsh?.client?.inject || [])
+  const staticBaselineModules = new Set([
+    '@deepseek-ai/dsh-client-ui-slots',
+    '@deepseek-ai/dsh-client-ui-primitives',
+  ])
   const required = [...client.matchAll(/require\("(@deepseek-ai\/[^"]+)"\)/g)].map((match) => match[1])
   assert.ok(required.length > 0, 'client.js 应至少依赖一个宿主模块')
-  for (const name of new Set(required)) assert.ok(injected.has(name), `${name} 未在 dsh.client.inject 中声明`)
+  for (const name of new Set(required)) {
+    if (staticBaselineModules.has(name)) continue
+    assert.ok(injected.has(name), `${name} 未在 dsh.client.inject 中声明`)
+  }
+
+  // 必须声明的核心动态模块
+  assert.ok(injected.has('@deepseek-ai/dsh-client-locale'), '缺少 dsh-client-locale')
+  assert.ok(injected.has('@deepseek-ai/dsh-client-ui-settings'), '缺少 dsh-client-ui-settings')
+  assert.ok(injected.has('@deepseek-ai/dsh-client-ui-workspace'), '缺少 dsh-client-ui-workspace')
+
+  // 本插件不冗余声明静态 baseline 包
+  assert.ok(!injected.has('@deepseek-ai/dsh-client-ui-slots'), '无需在 inject 中冗余声明内置 slots')
+  assert.ok(!injected.has('@deepseek-ai/dsh-client-ui-primitives'), '无需在 inject 中冗余声明内置 primitives')
+})
+
+test('client.js 必须使用内置 Button 组件，严禁直接裸传 PrimitiveButton', () => {
+  const client = readFileSync(new URL('../client.js', import.meta.url), 'utf8')
+  // 不得出现 h(PrimitiveButton, ...) 导致缺少 primitives 时渲染崩溃
+  assert.ok(!/h\(\s*PrimitiveButton\s*,/.test(client), 'client.js 不得直接裸传 PrimitiveButton 给 h()')
 })
 
 function makeManager(t, ctx = {}, engineOverrides = {}) {
@@ -992,6 +1016,24 @@ test('只修改账号名称或私聊策略不重载会话', async (t) => {
   assert.equal(result.account.name, '新名称')
   assert.equal(result.account.privateAccess, 'all')
   assert.deepEqual(reloads, [])
+})
+
+test('账号界面提供群访问策略并保存', () => {
+  const client = readFileSync(new URL('../client.js', import.meta.url), 'utf8')
+  assert.match(client, /t\("account\.groupAccess"\)/)
+  assert.match(client, /groupAccess: next\.groupAccess/)
+})
+
+test('群访问策略默认开放并可更新，旧客户端保存不会覆盖', async t => {
+  const manager = makeManager(t)
+  manager.startOne = async () => undefined
+  const created = await manager.connect('telegram', { token: 'group-policy-test' }, { provider: 'p', model: 'm', cwd: 'D:/repo/group', permission: 'review' })
+  assert.equal((await manager.updateAccount(created.accountId, {})).account.groupAccess, 'all')
+  const updated = await manager.updateAccount(created.accountId, { groupAccess: 'approved', privateAccess: 'all' })
+  assert.equal(updated.account.groupAccess, 'approved')
+  const preserved = await manager.updateAccount(created.accountId, { name: 'group' })
+  assert.equal(preserved.account.groupAccess, 'approved')
+  assert.equal((await manager.updateAccount(created.accountId, { groupAccess: 'disabled' })).account.groupAccess, 'disabled')
 })
 
 test('清空账号备注后恢复原来的自动序号，不按当前账号数重编', async (t) => {

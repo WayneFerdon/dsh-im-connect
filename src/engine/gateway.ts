@@ -1,29 +1,32 @@
 import { DeferredDelivery, DeliveryRejected, DeliveryUnavailable, type DeferredEntry } from './deferred-delivery.js'
+import { readLiveSessionHistory, hasSessionHistoryCapability, type HistorySession } from './session-history.js'
 import { ChoiceSendError } from './choice-delivery.js'
 import { sleepWithSignal } from './abort.js'
 import { ThinkingDisplayTracker, normalizeThinkingDisplay, type ThinkingDisplayTarget } from './thinking-display.js'
-import { assistantText } from './assistant-text.js'
+import { assistantText, isSilentReplyText } from './assistant-text.js'
 import { readDeliveryHistory } from './delivery-history.js'
 import { FileInputError, filePromptParts } from './file-input.js'
 import { ChoiceStore, type Choice } from './choices.js'
-import { MessageProgress, ProgressTracker, type TurnCompletion } from './message-progress.js'
-import { notice, replyText, withReplyLocale } from './command-locale.js'
+import { extractErrorDetail, MessageProgress, ProgressTracker, type TurnCompletion } from './message-progress.js'
+import { notice, replyText, withReplyLocale, type LocalizedTextValue } from './command-locale.js'
 import { FileDelivery, type DeliverySession } from './file-delivery.js'
 import { ChatCommands } from './chat-commands.js'
 import { canExecuteCommand, normalizeCommandPermissions, type CommandPermissions } from './command-permissions.js'
 import type { Context } from '@deepseek-ai/cordis'
 import { ImageInputError, imageInputFailure, imagePromptPart } from './image-input.js'
-import { APPROVAL_WAIT_MS, ApprovalBroker } from './approval.js'
+import { APPROVAL_WAIT_MS, ApprovalBroker, buildApprovalPrompt } from './approval.js'
 import { SessionMerger } from './merge.js'
 import { KeyedSerialQueue } from './keyed-queue.js'
 import { SessionRouter } from './router.js'
 import { initialSessionTitle, readSessionTitle } from './session-title.js'
 import { SeenStore } from './seen-store.js'
+import { feishuGroupSenderInstruction, mergeGroupContexts, prependGroupContext } from './group-context.js'
 import { SessionMapStore } from './session-store.js'
 import { readSessionHistory } from './session-history.js'
 import { TopicTitleStore, clampTopicName, type TopicMode } from './topic-title.js'
 import { ChatDisconnectStore } from './chat-disconnect.js'
 import { type ChatKind } from './session-id.js'
+import { archiveStateOf } from './session-archive.js'
 import { decideAccess } from './access.js'
 import { splitText } from './split.js'
 import { describeToolCall, formatThinkingChars, formatToolDuration } from './status-line.js'
@@ -96,9 +99,10 @@ export interface DeliveryOutcome {
 }
 
 /**
- * 平台是否已经明确答复「本次发送没有送达」。
+ * 是否有明确证据证明本次发送未落地。
  *
- * 只认渠道显式抛出的 {@link DeliveryRejected}（例如微信
+ * {@link DeliveryUnavailable} 只用于适配器证明连接建立前失败、请求尚未提交。
+ * 另一类是渠道显式抛出的 {@link DeliveryRejected}（例如微信
  * `/ilink/bot/sendmessage ret=-2 … prepare failed`、HTTP 429/503）：
  * 这类响应说明请求到达平台但未被受理，重发不会让用户收到两条。
  *
@@ -107,17 +111,12 @@ export interface DeliveryOutcome {
  * 请求可能已经落地。这些都保持「送达未知」，只由用户用 `/delivery retry` 决定。
  */
 export function isDefiniteSendFailure(error: unknown): boolean {
-  return error instanceof DeliveryRejected
+  return error instanceof DeliveryRejected || error instanceof DeliveryUnavailable
 }
 
 interface AgentLike {
   id?: string
-  session?: {
-    id?: string
-    /** `subagent` 表示这是子 Agent 的会话；决定它是否参与「子 Agent 监听」开关。 */
-    origin?: string
-    events?: readonly { type?: string; data?: Record<string, unknown> }[]
-  }
+  session?: HistorySession
 }
 
 interface ApprovalRequestLike {
@@ -126,6 +125,7 @@ interface ApprovalRequestLike {
   toolName?: string
   callId?: string
   reason?: string
+  displayReason?: LocalizedTextValue
   signal?: AbortSignal
 }
 
@@ -249,7 +249,7 @@ export class ImEngine {
   private readonly sessionActors = new Map<string, string>()
   private readonly chatActors = new Map<string, string>()
   private readonly interactionMessageIds = new Map<string, string | undefined>()
-  private readonly questionActors = new Map<string, string>()
+  private readonly questionActors = new Map<string, string | undefined>()
   private readonly questionDeliveries = new Map<string, Promise<InteractionDeliveryResult>>()
   private readonly questionPromptDelivered = new Set<string>()
   private readonly queues = new Map<string, Promise<void>>()
@@ -262,6 +262,8 @@ export class ImEngine {
   private readonly streamHints = new Map<string, StreamHint>()
   private readonly disposeEvents: Array<() => void> = []
   private readonly wrappedUserQuestionServices = new WeakSet<object>()
+  /** 归档集合读不到时只告警一次，避免每条消息刷日志。 */
+  private archivedUnknownWarned = false
   private legacyServiceTimer?: NodeJS.Timeout
   private disposed = false
   private readonly questionSelections = new Map<string, Set<number>>()
@@ -277,6 +279,17 @@ export class ImEngine {
   private readonly chatCommands: ChatCommands
   private readonly commandScopes = new Map<string, AbortController>()
   private readonly inputScopes = new Map<string, AbortController>()
+  /** 显式声明 NO_REPLY 静默协议的回合，收口时不追加任何通知。 */
+  private readonly silentTurns = new Set<string>()
+
+  private recordSilentTurn(sessionId: string, turn: number | undefined): void {
+    if (turn === undefined) return
+    if (this.silentTurns.size >= 1024) {
+      const oldest = this.silentTurns.values().next().value
+      if (oldest) this.silentTurns.delete(oldest)
+    }
+    this.silentTurns.add(`${sessionId}:${turn}`)
+  }
   /** 话题名回写状态：默认一个话题只命名一次。 */
   private readonly topicTitles: TopicTitleStore
   private readonly topicWrites = new KeyedSerialQueue()
@@ -306,6 +319,7 @@ export class ImEngine {
     deliveryFile?: string,
     private readonly sendRetryDelaysMs: readonly number[] = SEND_RETRY_DELAYS_MS,
     topicTitleFile?: string,
+    private readonly resolveGroupAccess: (channelId: string) => 'all' | 'approved' | 'disabled' = () => 'all',
     notify?: NotifyWiring,
     disconnectFile?: string,
   ) {
@@ -360,13 +374,11 @@ export class ImEngine {
       const rest = key.slice(sep + 1)
       const channel = this.channels.get(channelId)
       if (!channel) return
-      const merged: ImMessage = { chatId: rest.split(':').slice(1).join(':') || rest, text, kind: rest.startsWith('group:') ? 'group' : 'dm' }
+      const fallback: ImMessage = { chatId: rest.split(':').slice(1).join(':') || rest, text, kind: rest.startsWith('group:') ? 'group' : 'dm' }
+      const sources = this.takeMergedMessages(key, fallback)
+      const merged = this.composeMergedMessage(fallback, sources)
       // 合并窗口回调不在任何请求链路里，必须自兜底，否则 rejection 无人接
-      void this.inject(channel, merged, this.takeMergedMessages(key, merged)).catch((error) => {
-        const detail = error instanceof Error ? error.message : String(error)
-        this.log(`[${channelId}] 合并投递失败: ${detail}`)
-        channel.send(merged.chatId, notice(this.ctx, '消息处理失败，请查看本机日志。')).catch(() => undefined)
-      })
+      void this.injectMergedSafely(channel, merged, sources)
     })
     const on = (this.ctx as unknown as { on: (name: string, fn: (...args: unknown[]) => unknown, opts?: unknown) => () => void }).on
     if (typeof on === 'function') {
@@ -482,8 +494,12 @@ export class ImEngine {
     void this.router.disposeAll()
   }
 
-  attachMappedSessions(): Promise<void> {
-    return this.router.attachMappedSessions(() => !this.disposed)
+  recoverMappedSessions(): Promise<void> {
+    return this.router.recoverMappedSessions(() => !this.disposed)
+  }
+
+  attachMappedSessions(active: () => boolean): Promise<void> {
+    return this.router.attachMappedSessions(() => !this.disposed && active())
   }
 
   register(channel: ChannelAdapter): void {
@@ -588,6 +604,36 @@ export class ImEngine {
     return this.userAllowed(channelId, msg.userId)
   }
 
+  private accessDecision(channelId: string, channel: ChannelAdapter, msg: ImMessage, addressed = msg.addressed): ReturnType<typeof decideAccess> {
+    return decideAccess({
+      userAllowed: msg.kind === 'group' ? this.userAllowed(channelId, msg.userId) : this.isAuthorized(channelId, channel, msg),
+      kind: msg.kind === 'group' ? 'group' : 'dm',
+      addressed,
+      groupAccess: this.resolveGroupAccess(channelId),
+    })
+  }
+
+  /** 归档集合来自宿主全局 archive 集；读不到注册表时按“未归档”处理，只告警一次。 */
+  private isArchivedSession(sessionId: string): boolean {
+    const state = archiveStateOf(this.ctx as unknown as { get?(name: string, strict?: boolean): unknown }, sessionId)
+    if (state === 'unknown' && !this.archivedUnknownWarned) {
+      this.archivedUnknownWarned = true
+      this.log('[im-archive] 暂时读不到 workspaceRegistry.archivedSessionIds，归档判定按未归档放行')
+    }
+    return state === 'archived'
+  }
+
+  private isActorAuthorized(channelId: string, channel: ChannelAdapter, msg: ImMessage): boolean {
+    if (channel.authorizes?.(msg.userId ?? '') === false) return false
+    if (msg.kind === 'group') {
+      const policy = this.resolveGroupAccess(channelId)
+      if (policy === 'disabled') return false
+      if (policy === 'approved') return this.userAllowed(channelId, msg.userId)
+      return true
+    }
+    return this.isAuthorized(channelId, channel, msg)
+  }
+
   private async rejectUnauthorized(channelId: string, channel: ChannelAdapter, msg: ImMessage): Promise<void> {
     this.log(`[${channelId}] 拒绝未授权用户 ${msg.userId || '(无 userId)'}`)
     const hint = withReplyLocale(this.ctx, () => this.onUnauthorized?.(channelId, msg) ?? replyText('未授权：请管理员在设置 → IM助理 中批准你的访问。'))
@@ -602,18 +648,14 @@ export class ImEngine {
     try {
       if (msg.messageId && this.seen.has(`${channelId}:${msg.messageId}`)) return
       if (msg.messageId) this.seen.add(`${channelId}:${msg.messageId}`)
-      const decision = decideAccess({
-        userAllowed: this.isAuthorized(channelId, channel, msg),
-        kind: msg.kind === 'group' ? 'group' : 'dm',
-        addressed: msg.addressed,
-      })
+      const decision = this.accessDecision(channelId, channel, msg)
       if (decision === 'ignore') return
-      if (msg.userId) this.chatActors.set(`${channelId}:${msg.kind === 'group' ? 'group' : 'dm'}:${msg.chatId}`, msg.userId)
       if (decision === 'deny') {
         if (!msg.media?.length && await this.answerApproval(channelId, msg, this.approvalVerdict(msg.text))) return
         await this.rejectUnauthorized(channelId, channel, msg)
         return
       }
+      if (msg.userId) this.chatActors.set(`${channelId}:${msg.kind === 'group' ? 'group' : 'dm'}:${msg.chatId}`, msg.userId)
       if (!/^\/delivery(?:\s|$)/i.test(msg.text.trim())) void this.recoverDeliveries(channel, msg)
       let text = msg.text.trim()
       const kind: ChatKind = msg.kind === 'group' ? 'group' : 'dm'
@@ -663,8 +705,24 @@ export class ImEngine {
         return
       }
       if (binding && this.questions.has(binding.sessionId)) {
-        const actor = this.questionActors.get(binding.sessionId) ?? this.sessionActors.get(binding.sessionId)
-        if (actor && msg.userId !== actor) {
+        const questionActor = this.questionActors.has(binding.sessionId) ? this.questionActors.get(binding.sessionId) : this.sessionActors.get(binding.sessionId)
+        let isAuthorizedActor = false
+        if (questionActor) {
+          isAuthorizedActor = (msg.userId === questionActor)
+        } else {
+          const candidates = new Set<string>()
+          const sessionActor = this.sessionActors.get(binding.sessionId)
+          if (sessionActor) candidates.add(sessionActor)
+          if (kind === 'group') {
+            for (const entry of this.deferred.list(channel.id)) {
+              if (entry.sessionId === binding.sessionId && entry.message.kind === 'group' && entry.message.chatId === msg.chatId && entry.message.userId && !['sent', 'rejected', 'expired'].includes(entry.status)) {
+                candidates.add(entry.message.userId)
+              }
+            }
+          }
+          isAuthorizedActor = candidates.size === 0 || (!!msg.userId && candidates.has(msg.userId))
+        }
+        if (!isAuthorizedActor) {
           await this.deliver(channel, msg.chatId, notice(this.ctx, '只有发起当前任务的用户可以回答这个问题。'))
           return
         }
@@ -720,10 +778,25 @@ export class ImEngine {
         return
       }
       const mergeKey = `${channelId}:${msg.kind === 'group' ? 'group' : 'dm'}:${msg.chatId}`
+      if (msg.kind === 'group' && this.merger.has(mergeKey)) {
+        const pendingSources = this.mergedMessages.get(mergeKey)
+        const pendingUserId = pendingSources?.[pendingSources.length - 1]?.userId?.trim() || ''
+        const currentUserId = msg.userId?.trim() || ''
+        if (pendingUserId !== currentUserId) {
+          const flushedText = this.merger.flush(mergeKey)
+          const prevSources = this.takeMergedMessages(mergeKey, { chatId: msg.chatId, kind: 'group', text: flushedText ?? '' })
+          if (flushedText) {
+            const flushedMsg = this.composeMergedMessage({ chatId: msg.chatId, kind: 'group', text: flushedText }, prevSources)
+            await this.injectMergedSafely(channel, flushedMsg, prevSources)
+          }
+        }
+      }
       this.mergedMessages.set(mergeKey, [...(this.mergedMessages.get(mergeKey) ?? []), msg])
       const merged = this.merger.ingest(mergeKey, text)
       if (merged.kind === 'flushed' && merged.text) {
-        await this.inject(channel, { ...msg, text: merged.text }, this.takeMergedMessages(mergeKey, msg))
+        const sources = this.takeMergedMessages(mergeKey, msg)
+        const groupContext = mergeGroupContexts(sources)
+        await this.inject(channel, { ...msg, text: merged.text, ...(groupContext ? { groupContext } : {}) }, sources)
       }
     } catch (error) {
       this.log(`[${channelId}] 处理失败: ${error instanceof Error ? error.message : String(error)}`)
@@ -735,7 +808,8 @@ export class ImEngine {
     const channel = this.channels.get(entry.channelId)
     if (this.disposed || !channel) return false
     const binding = this.router.lookup(entry.channelId, entry.message.kind ?? 'dm', entry.message.chatId)
-    return binding?.sessionId === entry.sessionId && decideAccess({ userAllowed: this.isAuthorized(entry.channelId, channel, entry.message), kind: entry.message.kind, addressed: true }) === 'allow'
+    return binding?.sessionId === entry.sessionId && (entry.turn === undefined || !this.progress.hasNewerTurn(entry.sessionId, entry.turn))
+      && this.accessDecision(entry.channelId, channel, entry.message, true) === 'allow'
   }
 
   private async recoverDelivery(entry: DeferredEntry, fresh = false, explicit = false): Promise<'missing' | 'unavailable' | undefined> {
@@ -1025,6 +1099,29 @@ export class ImEngine {
     return messages
   }
 
+  private composeMergedMessage(fallback: ImMessage, sources: ImMessage[]): ImMessage {
+    const latest = sources[sources.length - 1]
+    const groupContext = mergeGroupContexts(sources) ?? fallback.groupContext
+    return {
+      ...fallback,
+      userId: latest?.userId ?? fallback.userId,
+      username: latest?.username ?? fallback.username,
+      addressed: latest?.addressed ?? fallback.addressed,
+      messageId: latest?.messageId ?? fallback.messageId,
+      platformMessageId: latest?.platformMessageId ?? fallback.platformMessageId,
+      ...(groupContext ? { groupContext } : {}),
+    }
+  }
+
+  /** 合并投递失败时就地记日志并通知用户，避免拖垮定时器或吞掉后续新发言人消息。 */
+  private async injectMergedSafely(channel: ChannelAdapter, merged: ImMessage, sources: ImMessage[]): Promise<void> {
+    await this.inject(channel, merged, sources).catch((error) => {
+      const detail = error instanceof Error ? error.message : String(error)
+      this.log(`[${channel.id}] 合并投递失败: ${detail}`)
+      channel.send(merged.chatId, notice(this.ctx, '消息处理失败，请查看本机日志。')).catch(() => undefined)
+    })
+  }
+
   /**
    * 距上一条消息超过阈值时换会话：隔了很久回来，通常不是同一件事。
    *
@@ -1059,6 +1156,7 @@ export class ImEngine {
 
   private async inject(channel: ChannelAdapter, msg: ImMessage, sources: ImMessage[] = [msg]): Promise<void> {
     if (this.disposed || this.channels.get(channel.id) !== channel) return
+    if (sources.some(source => source.kind === 'group' && this.accessDecision(channel.id, channel, source, true) !== 'allow')) return
     let scope = this.inputScopes.get(channel.id)
     if (!scope) this.inputScopes.set(channel.id, scope = new AbortController())
     const { signal } = scope
@@ -1072,14 +1170,24 @@ export class ImEngine {
     try {
       const kind: ChatKind = msg.kind === 'group' ? 'group' : 'dm'
       const initialTitle = initialSessionTitle(msg.text) || initialSessionTitle(msg.media?.find(item => item.name)?.name || '')
-      const title = initialTitle || msg.username || msg.chatId
+      const fallbackTitle = kind === 'dm' ? (msg.username || msg.chatId) : msg.chatId
+      const title = initialTitle || fallbackTitle
       const idleLimitMs = Math.max(0, (this.resolveConfig(channel.id).sessionIdleMinutes ?? 0) * 60_000)
       if (idleLimitMs > 0 && !signal.aborted) await this.rotateIdleSession(channel, kind, msg, title, idleLimitMs)
+      // 已归档（含被 rewind 替代）的会话再提交只会换到一个没有正文的 blocked 回合，这里先给出可操作提示。
+      const bound = this.router.lookup(channel.id, kind, msg.chatId)
+      if (bound && this.isArchivedSession(bound.sessionId)) {
+        this.log(`[${channel.id}] 会话 ${bound.sessionId} 已归档，未提交消息`)
+        await this.deliver(channel, msg.chatId, notice(this.ctx, '当前会话已归档或被回退替代，消息没有提交。请发送 /sessions 选择其他会话，或发送 /new 开始新会话；也可以在网页恢复该会话后重试。'))
+        return
+      }
       const binding = await this.router.getOrCreate(channel.id, kind, msg.chatId, title)
       this.router.touch(channel.id, kind, msg.chatId)
       if (initialTitle) this.router.setTitle(binding.sessionId, initialTitle, 'message')
       const content: Array<Record<string, unknown>> = []
-      if (msg.text.trim()) content.push({ type: 'text', text: msg.text.trim() })
+      const groupContext = kind === 'group' ? (mergeGroupContexts(sources) ?? msg.groupContext) : undefined
+      const promptText = prependGroupContext(msg.text, groupContext, (msg.media?.length ?? 0) > 0)
+      if (promptText) content.push({ type: 'text', text: promptText })
       for (const media of msg.media ?? []) {
         if (media.kind === 'image') content.push(await imagePromptPart(media))
         else if (media.kind === 'voice-text' && media.text) content.push({ type: 'text', text: `[语音] ${media.text}` })
@@ -1173,10 +1281,24 @@ export class ImEngine {
   }
 
   private approvalVerdict(text: string): boolean | undefined {
-    const value = text.trim().toLowerCase()
-    if (['批准', '同意', 'yes', 'y', 'allow'].includes(value)) return true
-    if (['拒绝', '不同意', 'no', 'n', 'reject', 'deny'].includes(value)) return false
-    return undefined
+    const match = (val: string): boolean | undefined => {
+      if (['批准', '同意', 'yes', 'y', 'allow'].includes(val)) return true
+      if (['拒绝', '不同意', 'no', 'n', 'reject', 'deny'].includes(val)) return false
+      return undefined
+    }
+    const direct = match(text.trim().toLowerCase())
+    if (direct !== undefined) return direct
+
+    // 防御性剥离可能的 mention 占位符、@ 前缀及伴随标点（如 "@_user_1 批准"、"@bot 批准"、"<@123> 同意"、"@bot: yes"）
+    const stripped = text
+      .replace(/<@!?\S+?>/g, '')
+      .replace(/@\S+\s+/g, '')
+      .replace(/@([a-zA-Z0-9_.-]+|所有人|全体成员|机器人)/gi, '')
+      .replace(/^[：:,，\s]+/, '')
+      .replace(/[ \t]+/g, ' ')
+      .trim()
+      .toLowerCase()
+    return match(stripped)
   }
 
   /**
@@ -1205,7 +1327,12 @@ export class ImEngine {
     }
     if (!remote) this.interactionMessageIds.set(sessionId, msg.messageId)
     const ok = this.broker.answer(sessionId, allow)
-    if (ok) await this.channels.get(channelId)?.send(msg.chatId, withReplyLocale(this.ctx, () => allow ? replyText('已批准。') : replyText('已拒绝。')))
+    if (ok) {
+      if (msg.userId && !this.sessionActors.has(sessionId)) {
+        this.sessionActors.set(sessionId, msg.userId)
+      }
+      await this.channels.get(channelId)?.send(msg.chatId, withReplyLocale(this.ctx, () => allow ? replyText('已批准。') : replyText('已拒绝。')))
+    }
     return ok
   }
 
@@ -1263,15 +1390,26 @@ export class ImEngine {
       const channel = binding ? this.channels.get(binding.channelId) : undefined
       if (!binding || !channel) return refused
       // 只记录真实发言人；不能拿 chatId 冒充用户，否则群聊会把发起者判成外人。
+      const recovered = !this.sessionActors.has(sessionId) && req.agent?.session
+        ? this.recoverQuestionActor(sessionId, req.agent.session).actor
+        : undefined
       const knownActor = this.sessionActors.get(sessionId)
         ?? this.chatActors.get(`${binding.channelId}:${binding.kind}:${binding.chatId}`)
+        ?? recovered
+        ?? (binding.kind === 'dm' ? binding.chatId : undefined)
       if (knownActor) this.sessionActors.set(sessionId, knownActor)
       const prompt = await withReplyLocale(this.ctx, () => this.approvalPrompt(req))
       const wait = this.broker.wait(sessionId, APPROVAL_WAIT_MS, req.signal)
       if (!wait) return refused
       const ticket = this.broker.token(sessionId)
       const delivery = await this.retryInteraction(channel, () => this.deliverInteraction(channel, binding.chatId, prompt, req.signal, {
-        sessionId, message: { chatId: binding.chatId, userId: knownActor ?? binding.chatId, kind: binding.kind, text: '', messageId: this.interactionMessageIds.get(sessionId) },
+        sessionId, message: {
+          chatId: binding.chatId,
+          userId: knownActor ?? (binding.kind === 'dm' ? binding.chatId : undefined),
+          kind: binding.kind,
+          text: '',
+          messageId: this.interactionMessageIds.get(sessionId),
+        },
         choices: withReplyLocale(this.ctx, () => [{ label: replyText('批准一次'), value: 'allow' }, { label: replyText('拒绝'), value: 'reject' }]),
         valid: () => this.broker.token(sessionId) === ticket && this.broker.isReady(sessionId),
       }))
@@ -1373,6 +1511,40 @@ export class ImEngine {
     }
   }
 
+  private recoverQuestionActor(sessionId: string, session: HistorySession | undefined): { hasHistory: boolean; actor?: string } {
+    if (!hasSessionHistoryCapability(session)) return { hasHistory: false }
+    try {
+      const events = readLiveSessionHistory(session)
+      if (!events) return { hasHistory: true }
+      let turn: number | undefined
+      let ids = new Set<string>()
+      for (const event of events) {
+        if (event.type === 'turn/start') {
+          turn = Number.isSafeInteger(event.data?.turn) ? event.data.turn : undefined
+          ids = new Set()
+        } else if (event.type === 'turn/end' && event.data?.turn === turn) {
+          turn = undefined
+          ids.clear()
+        } else if (turn !== undefined && event.type === 'user/message') {
+          if (typeof event.data?.id === 'string') ids.add(event.data.id)
+          if (typeof event.data?.source?.rpcId === 'string') ids.add(event.data.source.rpcId)
+        }
+      }
+      if (turn === undefined || !ids.size) return { hasHistory: true }
+      const binding = this.router.bindingForSession(sessionId)
+      if (!binding) return { hasHistory: true }
+      const channel = this.channels.get(binding.channelId)
+      if (!channel) return { hasHistory: true }
+      const actors = new Set(this.deferred.list(binding.channelId).filter(entry =>
+        ids.has(entry.id) && entry.sessionId === sessionId && entry.message.kind === binding.kind
+        && entry.message.chatId === binding.chatId && !!entry.message.userId
+        && (entry.turn === undefined || entry.turn === turn)
+        && !['sent', 'rejected', 'expired'].includes(entry.status)
+        && this.isActorAuthorized(binding.channelId, channel, entry.message) && this.validDelivery(entry),
+      ).map(entry => entry.message.userId!))
+      return { hasHistory: true, actor: actors.size === 1 ? actors.values().next().value : undefined }
+    } catch { return { hasHistory: true } }  }
+
   private async onUserQuestions(
     req: UserQuestionRequestLike,
     next: () => Promise<UserQuestionAnswer>,
@@ -1407,7 +1579,10 @@ export class ImEngine {
       throw req.signal.reason ?? new DOMException('Aborted', 'AbortError')
     }
     const initialBinding = this.router.bindingForSession(sessionId)
-    const actor = this.sessionActors.get(sessionId) ?? (initialBinding ? this.chatActors.get(`${initialBinding.channelId}:${initialBinding.kind}:${initialBinding.chatId}`) : undefined)
+    const recovered = this.recoverQuestionActor(sessionId, req.agent?.session)
+    const actor = recovered.hasHistory
+      ? (recovered.actor ?? (initialBinding?.kind === 'dm' ? initialBinding.chatId : undefined))
+      : this.sessionActors.get(sessionId) ?? (initialBinding ? this.chatActors.get(`${initialBinding.channelId}:${initialBinding.kind}:${initialBinding.chatId}`) : undefined) ?? (initialBinding?.kind === 'dm' ? initialBinding.chatId : undefined)
     if (actor) this.sessionActors.set(sessionId, actor)
     const typedQuestions = questions as UserQuestionItem[]
     return await this.runInteraction(sessionId, async () => {
@@ -1422,7 +1597,7 @@ export class ImEngine {
       // Abort can reject while the prompt send is still in flight; attach the
       // observer now, then await the same promise after presentation completes.
       void wait.catch(() => undefined)
-      if (actor) this.questionActors.set(sessionId, actor)
+      this.questionActors.set(sessionId, actor)
       const resume = this.progress.waiting(sessionId, true)
       try {
         const delivery = await this.retryInteraction(channel, () => this.deliverQuestionInteraction(sessionId, channel, binding.chatId, {
@@ -1569,12 +1744,10 @@ export class ImEngine {
   }
 
   private async approvalPrompt(req: ApprovalRequestLike): Promise<string> {
+    // IM 绑定会话走上游语义（v1.11.0 裁决），审批详情也用上游的统一封装：
+    // displayReason 本地化、关键参数摘要、原因排在工具/参数之前。
+    // fork 的并行审批文案在 formatPendingNotice（非 IM 会话的通知路径）里，不受影响。
     const toolName = req.toolName?.trim() || '工具操作'
-    const lines = [
-      replyText('DeepSeek Harness 需要你的审批：'),
-      '',
-      replyText('工具：{0}', toolName),
-    ]
     const callId = req.callId?.trim()
     const session = req.agent?.session
     const events = callId ? await readSessionHistory(this.ctx, session) ?? [] : []
@@ -1583,24 +1756,15 @@ export class ImEngine {
       if (item.type === 'tool/code-dispatch-start' || item.type === 'tool/ptc-dispatch-start') return item.data?.subCallId === callId
       return false
     }) : undefined
-    const args = event?.data?.arguments
-    let rendered = ''
-    try {
-      rendered = typeof args === 'string' ? args : args === undefined ? '' : JSON.stringify(args, null, 2)
-    } catch {
-      rendered = ''
-    }
-    if (rendered.trim() && rendered.length <= 6_000 && (!event?.data?.name || event.data.name === toolName)) {
-      lines.push(replyText('操作参数：'), rendered)
-    } else {
-      lines.push(replyText('参数暂时无法读取。可在网页或这里批准或拒绝。'))
-    }
-    const reason = req.reason?.trim()
-    if (reason) lines.push(replyText('原因：{0}', reason))
-    lines.push('', replyText('请精准回复「批准」或「拒绝」（也支持：同意 / 不同意 / yes / allow / no / reject）。'))
-    // IM 只是并行通路：这里到期只是不再收回答，网页上的原生提示还在。
-    lines.push(replyText('在此 {0} 分钟内未回复，这里将不再接受回答；网页上的提示仍然有效。', APPROVAL_WAIT_MS / 60_000))
-    return lines.join('\n')
+    const argumentsAvailable = event !== undefined && (!event?.data?.name || event.data.name === toolName)
+    return buildApprovalPrompt({
+      toolName,
+      reason: req.reason,
+      displayReason: req.displayReason,
+      arguments: event?.data?.arguments,
+      argumentsAvailable,
+      waitMinutes: APPROVAL_WAIT_MS / 60_000,
+    })
   }
 
   /**
@@ -1632,6 +1796,9 @@ export class ImEngine {
     // 非 IM 会话的动态在这里收口；已有 IM 绑定的会话继续走下面的被动回复。
     this.notifier?.observe(session, event)
     if (event.type === 'turn/start' && Number.isSafeInteger(event.data?.turn)) {
+      if (!this.disposed) void this.router.onTurnStarted(id, () => !this.disposed).catch(error => {
+        this.log(`[im-session] 首轮挂载工作区失败: ${error instanceof Error ? error.message : String(error)}`)
+      })
       const previous = this.observedTurns.get(id)
       if (previous === undefined || event.data.turn >= previous) {
         if (this.observedTurns.size >= 1024) this.observedTurns.delete(this.observedTurns.keys().next().value!)
@@ -1665,7 +1832,17 @@ export class ImEngine {
     if (event.type !== 'turn/end') this.progress.event(id, event)
     const outcome: DeliveryOutcome = { ok: !skip, content: false }
     const deferEnd = event.type === 'turn/end' && this.replyFinalization.keys().includes(id)
-    const process = () => skip ? Promise.resolve() : this.processSessionEvent(session, event, outcome, trackedEnd)
+    const process = async () => {
+      if (event.type === 'assistant/message' && event.surfaceOp === 'append' && !invalid
+        && binding && channel && !this.router.isMuted(id)) {
+        const content = event.data?.message?.content
+        // Tool-call narration is not an authoritative final body to replay after a crash.
+        const text = Array.isArray(content) && content.some(part => part?.type === 'tool-call')
+          ? undefined : assistantText(content, channel.skipInterimText)
+        if (text) this.deferred.preserveText(id, turn, text)
+      }
+      if (!skip) await this.processSessionEvent(session, event, outcome, trackedEnd)
+    }
     let work: Promise<void>
     if (event.type === 'assistant/message') {
       // Start now, registering content before a synchronous turn/end; queue only its barrier.
@@ -1865,7 +2042,7 @@ export class ImEngine {
       const thinkingFinal = this.thinking.finish(thinkingTarget)
       this.progress.delivery(sessionId, thinkingTurn, thinkingFinal.then(() => undefined))
       this.streamHints.delete(streamKey)
-      const reason = (event.data as { reason?: { kind?: string; error?: { message?: string } } } | undefined)?.reason
+      const reason = (event.data as { reason?: { kind?: string; error?: unknown } } | undefined)?.reason
       this.log(`[${channel.id}] 回合结束 ${sessionId}: ${reason?.kind ?? 'ok'}`)
       const failure = imTurnFailure(reason)
       if (failure && !trackedEnd) {
@@ -1894,6 +2071,10 @@ export class ImEngine {
     if (event.type === 'assistant/message') {
       let stopped = false
       try {
+        if (isSilentReplyText(event.data?.message?.content)) {
+          const turn = (event.data as { turn?: number })?.turn ?? this.observedTurns.get(sessionId)
+          this.recordSilentTurn(sessionId, turn)
+        }
         const text = assistantText(event.data?.message?.content, channel.skipInterimText)
         if (text === undefined) {
           this.log(`[${channel.id}] 跳过含工具调用的中间叙述 ${sessionId}`)
@@ -2058,17 +2239,22 @@ export class ImEngine {
     await this.syncTopicName(sessionId, title, true)
   }
 
-  /** 正常交付保持安静；仅异常结果追加必要文字提示。 */
+  /** 正常交付与空回复回合保持安静；仅异常失败结果追加必要文字提示。 */
   private async notifyCompletion(result: TurnCompletion): Promise<void> {
+    const silentKey = `${result.sessionId}:${result.turn}`
+    const isSilent = this.silentTurns.has(silentKey)
+    if (isSilent) this.silentTurns.delete(silentKey)
     if (result.status === 'completed') return
-    const status = result.status
     const first = result.items[0]
     if (!first) return
     const { channel, message } = first
+    // 显式声明 NO_REPLY 静默协议的回合，收口时不追加任何通知
+    if (result.status === 'empty' && isSilent) return
+    const status = result.status
     const valid = () => {
       const current = this.router.lookup(channel.id, message.kind ?? 'dm', message.chatId)
       return !this.disposed && this.channels.get(channel.id) === channel && current?.sessionId === result.sessionId
-        && (message.kind === 'group' || this.isAuthorized(channel.id, channel, message))
+        && this.accessDecision(channel.id, channel, message, true) === 'allow'
         && (!channel.canDeliverDeferred || channel.canDeliverDeferred())
         && !this.progress.hasNewerTurn(result.sessionId, result.turn)
         && !this.questions.has(result.sessionId) && !this.broker.has(result.sessionId)
@@ -2078,13 +2264,23 @@ export class ImEngine {
     const notified = await withReplyLocale(this.ctx, async () => {
       const text = ({
         empty: replyText('本次处理已结束，未返回可投递的结果。可补充要求后继续。'),
-        error: replyText('本次处理失败，已返回的内容保留。请查看会话状态，或补充要求后重试。'),
+        error: [
+          replyText('本次处理失败，已返回的内容保留。请查看会话状态，或补充要求后重试。'),
+          result.errorDetail ? replyText('原因：{0}', result.errorDetail) : '',
+        ].filter(Boolean).join('\n\n'),
         cancelled: result.reasonKind === 'max-tokens'
           ? replyText('本次处理已达到输出长度上限，已返回的内容保留。可发送「继续」接续生成。')
           : replyText('本次处理已停止，已返回的内容保留。可直接发消息继续。'),
         'delivery-failed': replyText('本次处理已结束，但部分回复或文件未能发送。查看交付记录：/delivery；完整结果和文件请在网页查看，不会自动重复执行任务。'),
       })[status]
       if (!valid()) return
+      const noticeId = `completion:${result.sessionId}:${result.turn}:${status}`
+      try {
+        if (!this.deferred.beginNotice(noticeId, result.sessionId, channel.id, message, text, result.turn)) return
+      } catch (error) {
+        this.log(`[im-delivery] 完成通知记录失败: ${error instanceof Error ? error.message : String(error)}`)
+        return
+      }
       if (result.status === 'error' || result.status === 'cancelled' || result.status === 'empty') {
         for (const entry of this.deferred.list(channel.id, message)) if (entry.sessionId === result.sessionId && entry.turn === result.turn && entry.status === 'waiting') {
           this.deferred.patch(entry.id, { status: 'unknown' })
@@ -2099,11 +2295,14 @@ export class ImEngine {
           const body = text
           // 复用已有回复流发送异常说明；收口结果不明时不重复发送。
           await taken.stream.finish([taken.text, body].filter(Boolean).join('\n\n'))
+          this.deferred.patch(noticeId, { status: 'sent' })
           return true
         }
       }
-      const outcome = { ok: true }
+      const outcome: DeliveryOutcome = { ok: true }
       await this.deliver(channel, message.chatId, text, outcome)
+      if (outcome.ok) this.deferred.patch(noticeId, { status: 'sent' })
+      else if (outcome.definite) this.deferred.patch(noticeId, { status: 'ready' })
       return outcome.ok
     })
     if (notified) for (const id of terminalIds) this.deferred.patch(id, { status: 'sent' })
@@ -2196,6 +2395,17 @@ export class ImEngine {
   }
 
   /**
+   * 飞书/Lark 群聊发送者元信息系统提示：只对已绑定飞书或 Lark 群聊的会话注入。
+   */
+  groupContextInstructionForSession(sessionId: string): string {
+    const binding = this.router.bindingForSession(sessionId)
+    if (!binding || binding.kind !== 'group') return ''
+    const platform = binding.channelId.split('_', 1)[0]
+    if (platform !== 'feishu' && platform !== 'lark') return ''
+    return feishuGroupSenderInstruction()
+  }
+
+  /**
    * 发送一个分片，平台明确拒绝时按 {@link SEND_RETRY_DELAYS_MS} 退避重试。
    * 结果不明的失败（超时、网络中断）立即返回：请求可能已经送达。
    * 等待超过 `deadline` 就放弃，让整条回复的重试开销有上界。
@@ -2233,6 +2443,17 @@ export class ImEngine {
     return this.formatQuestion(question, index, total, withButtons ? { ...options, withButtons: true } : options)
   }
 
+  private canDeliverGroupInteraction(channelId: string, channel: ChannelAdapter, chatId: string, actor?: string): boolean {
+    const policy = this.resolveGroupAccess(channelId)
+    if (policy === 'disabled') return false
+    if (policy === 'all') return true
+    if (actor && actor !== chatId) {
+      if (channel.authorizes?.(actor) === false) return false
+      return this.userAllowed(channelId, actor)
+    }
+    return (this.extraAllow.get(channelId)?.size ?? 0) > 0
+  }
+
   private deliverQuestionInteraction(
     sessionId: string,
     channel: ChannelAdapter,
@@ -2243,7 +2464,10 @@ export class ImEngine {
     let tracked: Promise<InteractionDeliveryResult>
     const current = this.questions.current(sessionId)
     const binding = this.router.bindingForSession(sessionId)
-    const actor = this.questionActors.get(sessionId) ?? this.sessionActors.get(sessionId) ?? (binding ? this.chatActors.get(`${binding.channelId}:${binding.kind}:${binding.chatId}`) : undefined) ?? (binding?.kind === 'dm' ? chatId : undefined)
+    const actor = this.questionActors.has(sessionId) ? this.questionActors.get(sessionId) : this.sessionActors.get(sessionId) ?? (binding ? this.chatActors.get(`${binding.channelId}:${binding.kind}:${binding.chatId}`) : undefined) ?? (binding?.kind === 'dm' ? chatId : undefined)
+    if (binding?.kind === 'group' && !this.canDeliverGroupInteraction(channel.id, channel, chatId, actor)) {
+      return Promise.resolve({ status: 'failed', deliveredAny: false, retrySafe: false })
+    }
     const selected = this.questionSelections.get(sessionId) ?? new Set<number>()
     const choices: Choice[] = current?.question.options?.map((option, index) => ({
       label: (current.question.multiSelect && selected.has(index) ? '✓ ' : '') + option.label,
@@ -2299,6 +2523,8 @@ export class ImEngine {
   ): Promise<InteractionDeliveryResult> {
     let deliveredAny = false
     // 拿不准卡片是否送达（delivery-unknown）时，整条重试可能让用户收到两套按钮，不能安全重试。
+    const allowed = () => !interactive || interactive.message.kind !== 'group' || this.canDeliverGroupInteraction(channel.id, channel, interactive.message.chatId, interactive.message.userId)
+    if (!allowed()) return { status: 'failed', deliveredAny, retrySafe: false }
     const requiresDefinite = channel.interactionRetryRequiresDefinite === true
     let cardUnknown = false
     // 分片失败统一收口：仅当「确定没送达过任何内容」时才允许上层整条重试。
@@ -2344,12 +2570,14 @@ export class ImEngine {
           }
         },
       }) : channel
+      if (!allowed()) return { status: 'failed', deliveredAny, retrySafe: false }
       const body = overflow > 0 ? (interactive.cardText ?? text).slice(-cardRoom) : (interactive.cardText ?? text)
       const result = await withReplyLocale(this.ctx, () => this.choices.show(choiceChannel, interactive.message, body, interactive.choices,
-        interactive.sessionId, interactive.valid, replyText('点击按钮或按提示回复文字。')))
+        interactive.sessionId, () => allowed() && interactive.valid(), replyText('点击按钮或按提示回复文字。')))
       if (!result) return { status: signal?.aborted ? 'aborted' : 'delivered', deliveredAny: true }
     }
     for (const chunk of splitText(tail, channel.maxMessageLength)) {
+      if (!allowed()) return { status: 'failed', deliveredAny, retrySafe: false }
       if (signal?.aborted) return { status: 'aborted', deliveredAny }
       try {
         await channel.send(chatId, chunk)

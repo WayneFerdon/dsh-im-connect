@@ -1,5 +1,6 @@
 import assert from 'node:assert/strict'
 import { mkdtempSync, rmSync } from 'node:fs'
+import { createRequire } from 'node:module'
 import { tmpdir } from 'node:os'
 import { dirname, join } from 'node:path'
 import { pathToFileURL } from 'node:url'
@@ -156,6 +157,58 @@ test('删除通知后存储查询失败时保留频道索引', async t => {
   } finally { f.engine.dispose() }
 })
 
+test('绑定会话已归档或被回退替代时，普通消息回一句可操作提示而不是静默丢弃', async t => {
+  const archived = []
+  const f = makeEngine(t, undefined, undefined, { workspaceRegistry: { archivedSessionIds: archived } })
+  f.engine.addAllowed('telegram', 'user-1')
+  let followed = 0
+  f.ctx.agents.get = () => ({ followup() { followed += 1 } })
+  try {
+    archived.push(f.dmSessionId)
+    t.after(() => f.engine.dispose())
+    f.inbound({ chatId: 'user-1', userId: 'user-1', kind: 'dm', text: '继续', messageId: 'archived-1' })
+    await waitFor(() => f.sent.length === 1)
+    assert.match(f.sent[0].text, /归档|回退/)
+    assert.match(f.sent[0].text, /\/sessions/)
+    assert.equal(followed, 0, '已归档会话不得再向宿主提交，否则只会得到一个没有回执的 blocked 回合')
+  } finally { f.engine.dispose() }
+})
+
+test('归档查询失败时不能把普通消息当成已归档', async t => {
+  const f = makeEngine(t, undefined, undefined, {
+    workspaceRegistry: { get archivedSessionIds() { throw new Error('registry unavailable') } },
+  })
+  f.engine.addAllowed('telegram', 'user-1')
+  let followed = 0
+  f.ctx.agents.get = () => ({ followup() { followed += 1 } })
+  try {
+    t.after(() => f.engine.dispose())
+    f.inbound({ chatId: 'user-1', userId: 'user-1', kind: 'dm', text: '继续', messageId: 'archived-unknown' })
+    await waitFor(() => followed === 1)
+    assert.equal(f.sent.length, 0)
+  } finally { f.engine.dispose() }
+})
+
+test('归档集合读不到时每引擎只告警一次，不逐条刷日志', async t => {
+  const logs = []
+  const f = makeEngine(t, undefined, undefined, {
+    workspaceRegistry: { get archivedSessionIds() { throw new Error('registry unavailable') } },
+  }, { log: (line) => logs.push(line) })
+  f.engine.addAllowed('telegram', 'user-1')
+  // 关闭合并窗口，否则两条消息会被并成一次注入，测不出告警频率。
+  f.engine.channels.get('telegram').skipMerge = true
+  let followed = 0
+  f.ctx.agents.get = () => ({ followup() { followed += 1 } })
+  try {
+    t.after(() => f.engine.dispose())
+    f.inbound({ chatId: 'user-1', userId: 'user-1', kind: 'dm', text: '一', messageId: 'warn-once-1' })
+    await waitFor(() => followed === 1)
+    f.inbound({ chatId: 'user-1', userId: 'user-1', kind: 'dm', text: '二', messageId: 'warn-once-2' })
+    await waitFor(() => followed === 2)
+    assert.equal(logs.filter(line => line.includes('[im-archive]')).length, 1, '同一引擎实例只应告警一次')
+  } finally { f.engine.dispose() }
+})
+
 test('workspace 接续的普通 Host ID 会话回传回复、标题及审批，未绑定会话不回传', async t => {
   const { engine, sent, handlers, store, inbound } = makeEngine(t)
   engine.addAllowed('telegram', 'user-1')
@@ -265,7 +318,7 @@ function makeEngine(t, onUnauthorized, sendImpl, services = {}, options = {}) {
     agentPreset: 'standard',
     mergeTimeoutSecs: 1,
     permissionPreset: 'danger-full-access',
-  }, () => undefined, onUnauthorized, undefined, options.resolvePrivateAccess, options.resolveCommandPermissions, undefined, [0], undefined, options.notify)
+  }, options.log ?? (() => undefined), onUnauthorized, undefined, options.resolvePrivateAccess, options.resolveCommandPermissions, undefined, [0], undefined, options.resolveGroupAccess, options.notify)
   const sent = []
   let inbound
   if (options.notifyChannel) engine.register(options.notifyChannel)
@@ -282,9 +335,30 @@ function makeEngine(t, onUnauthorized, sendImpl, services = {}, options = {}) {
     setMessageHandler(h) { inbound = h },
     status() { return '轮询中' },
     ...(options.authorizes ? { authorizes: options.authorizes } : {}),
+    ...(options.sendChoices ? { sendChoices: options.sendChoices } : {}),
   })
   return { engine, inbound, sent, handlers, dmSessionId, groupSessionId, store, ctx }
 }
+
+test('首轮宿主事件挂回 IM 工作区，后续回合不重复挂载且不影响普通会话', async t => {
+  const ids = []
+  let attempts = 0
+  const workspace = { path: 'D:/chosen', sessionIds: ids, async attachSession(id) { attempts++; ids.push(id) } }
+  const f = makeEngine(t, undefined, undefined, { workspaceRegistry: { list: () => [workspace] } })
+  t.after(() => f.engine.dispose())
+  const record = f.store.get('telegram:dm:user-1')
+  f.store.upsert('telegram:dm:user-1', { ...record, cwd: workspace.path })
+  f.store.saveHistory({ ...record, sessionId: 'ordinary-session', adopted: true, cwd: workspace.path })
+  const emit = (id, type, turn) => f.handlers['session/event']({ id }, { type, data: { turn } })
+  emit(f.dmSessionId, 'session/title', 0)
+  assert.equal(attempts, 0)
+  emit(f.dmSessionId, 'turn/start', 1)
+  emit(f.dmSessionId, 'turn/start', 2)
+  emit('ordinary-session', 'turn/start', 1)
+  await waitFor(() => ids.includes(f.dmSessionId))
+  assert.deepEqual(ids, [f.dmSessionId])
+  assert.equal(attempts, 1)
+})
 
 test('宿主标题事件同步到频道索引，手动标题不被自动事件覆盖', async t => {
   const { engine, handlers, dmSessionId, store } = makeEngine(t)
@@ -324,6 +398,174 @@ test('/help 说明新旧会话行为及 /clear 别名', async t => {
     assert.match(sent[0].text, /旧会话保留在频道列表/)
   } finally { engine.dispose() }
 })
+
+test('群白名单独立于私聊全开放，拒绝者不改变活跃身份', async t => {
+  const { engine, inbound, sent } = makeEngine(t, undefined, undefined, {}, { resolvePrivateAccess: () => 'all', resolveGroupAccess: () => 'approved' })
+  engine.addAllowed('telegram', 'trusted')
+  try {
+    inbound({ chatId: 'chat-9', userId: 'trusted', text: '/help', kind: 'group', addressed: true, messageId: 'group-trusted' })
+    await waitFor(() => sent.length === 1)
+    inbound({ chatId: 'chat-9', userId: 'stranger', text: '/help', kind: 'group', addressed: true, messageId: 'group-stranger' })
+    await waitFor(() => engine.seen.has('telegram:group-stranger'))
+    assert.equal(sent.length, 1)
+    assert.equal(engine.chatActors.get('telegram:group:chat-9'), 'trusted')
+  } finally { engine.dispose() }
+})
+
+test('群交互提示重试前检查群策略', async t => {
+  let policy = 'all'
+  const { engine, sent } = makeEngine(t, undefined, undefined, {}, { resolveGroupAccess: () => policy })
+  const channel = engine.channels.get('telegram')
+  const interactive = { sessionId: 'session', message: { chatId: 'chat-9', userId: 'trusted', kind: 'group', text: '' }, choices: [], valid: () => true }
+  policy = 'disabled'
+  try {
+    const result = await engine.deliverInteraction(channel, 'chat-9', 'prompt', undefined, interactive)
+    assert.equal(result.status, 'failed')
+    assert.equal(sent.length, 0)
+  } finally { engine.dispose() }
+})
+
+test('合并窗口结束时策略已关闭不创建或触碰会话', async t => {
+  const { engine, store } = makeEngine(t, undefined, undefined, {}, { resolveGroupAccess: () => 'disabled' })
+  const before = structuredClone(store.get('telegram:group:chat-9'))
+  const channel = engine.channels.get('telegram')
+  try {
+    await engine.inject(channel, { chatId: 'chat-9', kind: 'group', text: 'merged' }, [{ chatId: 'chat-9', userId: 'trusted', kind: 'group', text: 'merged' }])
+    assert.deepEqual(store.get('telegram:group:chat-9'), before)
+  } finally { engine.dispose() }
+})
+
+test('补发时重新检查当前群策略和原发言人', t => {
+  let policy = 'all'
+  const { engine, groupSessionId } = makeEngine(t, undefined, undefined, {}, { resolvePrivateAccess: () => 'all', resolveGroupAccess: () => policy })
+  const entry = { channelId: 'telegram', sessionId: groupSessionId, message: { chatId: 'chat-9', userId: 'stranger', kind: 'group', text: '' } }
+  try {
+    assert.equal(engine.validDelivery(entry), true)
+    policy = 'approved'
+    assert.equal(engine.validDelivery(entry), false)
+    engine.addAllowed('telegram', 'stranger')
+    assert.equal(engine.validDelivery(entry), true)
+    policy = 'disabled'
+    assert.equal(engine.validDelivery(entry), false)
+  } finally { engine.dispose() }
+})
+
+test('禁用群聊时已批准用户也不能触发命令', async t => {
+  const { engine, inbound, sent } = makeEngine(t, undefined, undefined, {}, { resolveGroupAccess: () => 'disabled' })
+  engine.addAllowed('telegram', 'trusted')
+  try {
+    inbound({ chatId: 'chat-9', userId: 'trusted', text: '/help', kind: 'group', addressed: true, messageId: 'group-disabled' })
+    await waitFor(() => engine.seen.has('telegram:group-disabled'))
+    assert.equal(sent.length, 0)
+  } finally { engine.dispose() }
+})
+
+test('群聊准入=approved 时，重载导致 actor 内存缓存丢失后，审批请求仍能正常投递而不被静默拒绝', async t => {
+  const { engine, handlers, groupSessionId, sent } = makeEngine(t, undefined, undefined, {}, { resolveGroupAccess: () => 'approved' })
+  engine.addAllowed('telegram', 'trusted')
+  engine.sessionActors.clear()
+  engine.chatActors.clear()
+  try {
+    const req = { agent: { session: { id: groupSessionId } }, toolName: 'bash' }
+    const approvalPromise = handlers['approval/request'](req, async () => 'fallback')
+    await waitFor(() => engine.broker.isReady(groupSessionId) || sent.length > 0)
+    assert.equal(engine.broker.isReady(groupSessionId), true)
+    assert.equal(sent.length, 1)
+    assert.match(sent[0].text, /bash/)
+    engine.broker.cancel(groupSessionId)
+    await approvalPromise
+  } finally { engine.dispose() }
+})
+
+test('群聊准入=approved 时，重载后群内审批卡片按钮可被白名单用户正常点击批准', async t => {
+  const cards = []
+  const { engine, inbound, handlers, groupSessionId, sent } = makeEngine(t, undefined, undefined, {}, {
+    resolveGroupAccess: () => 'approved',
+    sendChoices: async (msg, text, buttons) => {
+      cards.push({ msg, text, buttons })
+      return { close: async () => {} }
+    },
+  })
+  engine.addAllowed('telegram', 'trusted')
+  engine.sessionActors.clear()
+  engine.chatActors.clear()
+  try {
+    const req = { agent: { session: { id: groupSessionId } }, toolName: 'bash' }
+    const approvalPromise = handlers['approval/request'](req, async () => 'fallback')
+    await waitFor(() => cards.length > 0)
+    assert.equal(cards.length, 1)
+    const approveBtn = cards[0].buttons[0]
+    assert.match(approveBtn.label, /批准/)
+    inbound({ chatId: 'chat-9', userId: 'trusted', text: '', kind: 'group', actionToken: approveBtn.token, messageId: 'click-btn-1' })
+    const verdict = await approvalPromise
+    assert.equal(verdict, 'allowed-once')
+    assert.equal(engine.sessionActors.get(groupSessionId), 'trusted')
+  } finally { engine.dispose() }
+})
+
+test('群聊准入=approved 时，重载导致 actor 内存缓存丢失后，提问请求仍能正常投递', async t => {
+  const { engine, handlers, groupSessionId, sent } = makeEngine(t, undefined, undefined, {}, { resolveGroupAccess: () => 'approved' })
+  engine.addAllowed('telegram', 'trusted')
+  engine.sessionActors.clear()
+  engine.chatActors.clear()
+  try {
+    const questionsReq = { agent: { id: groupSessionId }, questions: [{ id: 'q1', question: '请选择', options: [{ label: '选项1' }] }] }
+    const questionPromise = handlers['user-questions/request'](questionsReq, async () => ({ answers: [] }))
+    await waitFor(() => engine.questions.isReady(groupSessionId) || sent.length > 0)
+    assert.equal(engine.questions.isReady(groupSessionId), true)
+    assert.equal(sent.length, 1)
+    assert.match(sent[0].text, /请选择/)
+    engine.questions.cancel(groupSessionId, new Error('cancel test'))
+    await assert.rejects(questionPromise)
+  } finally { engine.dispose() }
+})
+
+test('群聊准入=approved 时，若明确记录的发起人不在白名单，交互与提问均被拦截', async t => {
+  const { engine, handlers, groupSessionId, sent } = makeEngine(t, undefined, undefined, {}, { resolveGroupAccess: () => 'approved' })
+  engine.addAllowed('telegram', 'trusted')
+  engine.sessionActors.set(groupSessionId, 'unauthorized-user')
+  try {
+    const req = { agent: { session: { id: groupSessionId } }, toolName: 'bash' }
+    const result = await handlers['approval/request'](req, async () => 'fallback')
+    assert.equal(result, 'rejected')
+    assert.equal(sent.length, 0)
+
+    const questionsReq = { agent: { id: groupSessionId }, questions: [{ id: 'q1', question: '请选择', options: [{ label: '选项1' }] }] }
+    await assert.rejects(
+      handlers['user-questions/request'](questionsReq, async () => ({ answers: [] })),
+      /交互问题未能发送到原聊天/,
+    )
+    assert.equal(sent.length, 0)
+  } finally { engine.dispose() }
+})
+
+test('recoverQuestionActor 在 approved 模式下严格校验白名单，不误认陌生人', t => {
+  const { engine, groupSessionId } = makeEngine(t, undefined, undefined, {}, { resolveGroupAccess: () => 'approved' })
+  try {
+    engine.deferred.list = () => [{
+      id: 'msg-1',
+      sessionId: groupSessionId,
+      status: 'waiting',
+      channelId: 'telegram',
+      message: { kind: 'group', chatId: 'chat-9', userId: 'stranger', text: '' },
+    }]
+    const fakeSession = {
+      capability: { history: true },
+      events: [
+        { type: 'turn/start', data: { turn: 1 } },
+        { type: 'user/message', data: { id: 'msg-1', turn: 1 } },
+      ],
+    }
+    const resStranger = engine.recoverQuestionActor(groupSessionId, fakeSession)
+    assert.equal(resStranger.actor, undefined)
+
+    engine.addAllowed('telegram', 'stranger')
+    const resAllowed = engine.recoverQuestionActor(groupSessionId, fakeSession)
+    assert.equal(resAllowed.actor, 'stranger')
+  } finally { engine.dispose() }
+})
+
+
 
 test('账号显式允许所有私聊用户时覆盖渠道本地白名单', async (t) => {
   const { engine, inbound, sent } = makeEngine(t, undefined, undefined, {}, {
@@ -423,13 +665,31 @@ test('群聊 @ 后无需绑定', async (t) => {
   }
 })
 
+async function createContractSession(root, sessionId) {
+  const dshSession = await import(pathToFileURL(join(root, 'dsh-session/lib/index.js')).href)
+  const sid = dshSession.SessionId(sessionId)
+  if (typeof dshSession.Session?.create === 'function') return dshSession.Session.create(sid)
+  const { Session } = await import(pathToFileURL(join(root, 'dsh-session-store/lib/index.js')).href)
+  const { ArraySessionData, SessionDataService } = await import(pathToFileURL(join(root, 'dsh-session-data/lib/index.js')).href)
+  let service
+  if (typeof SessionDataService === 'function') {
+    const req = createRequire(join(root, 'dsh-session-data/package.json'))
+    const { Context } = await import(pathToFileURL(req.resolve('@deepseek-ai/cordis')).href)
+    service = new class extends SessionDataService {
+      createData() { throw new Error('not implemented') }
+      open() { throw new Error('not implemented') }
+    }(new Context())
+  }
+  const log = dshSession.checkSessionLog(sid, dshSession.buildSessionHeader(sid), undefined, undefined, 'snapshot')
+  return Session.fromData(new ArraySessionData(log, service), { mode: 'create' })
+}
+
 for (const eventType of ['tool/call', 'tool/code-dispatch-start', 'tool/ptc-dispatch-start']) {
   test(`真实 Session 审批读取快照并完成 IM 回执：${eventType}`, { skip: !process.env.DSH_CHAT_CONTRACT_ROOT }, async t => {
     const root = dirname(process.env.DSH_CHAT_CONTRACT_ROOT)
-    const { Session, SessionId } = await import(pathToFileURL(join(root, 'dsh-session/lib/index.js')).href)
     const { engine, inbound, sent, handlers, dmSessionId } = makeEngine(t)
     engine.addAllowed('telegram', 'user-1')
-    const session = Session.create(SessionId(dmSessionId))
+    const session = await createContractSession(root, dmSessionId)
     const key = eventType === 'tool/call' ? 'callId' : 'subCallId'
     session.append(eventType, { [key]: 'real-call', rootCallId: 'root', parentCallId: 'root', name: 'bash', arguments: { command: 'npm test' } })
     session.append(eventType, { [key]: 'other-call', rootCallId: 'root', parentCallId: 'root', name: 'bash', arguments: { command: 'wrong-command' } })
@@ -594,7 +854,7 @@ test('未答复的审批不会进入下一轮，IM 到期即拒绝并提示超�
     }, () => new Promise(() => {}))
     let settled
     pending.then((value) => { settled = value })
-    await flushUntil(() => sent.some((item) => item.text.includes('这里将不再接受回答')))
+    await flushUntil(() => sent.some((item) => item.text.includes('分钟内未回复将取消')))
     inbound({ chatId: 'user-1', userId: 'user-1', text: 'can you repeat that in English?', kind: 'dm', messageId: 'later' })
     await flushUntil(() => sent.some((item) => item.text.includes('还有未完成的审批')))
     assert.equal(sent.some((item) => item.text.includes('消息处理失败')), false)
@@ -1576,4 +1836,198 @@ test('断开接入不影响全局监听：非 IM 会话的通知照常推送', a
   } finally {
     engine.dispose()
   }
+})
+
+test('审批提示优先使用宿主本地化 displayReason 并置于工具与参数之前，无 displayReason 时回退 reason', async (t) => {
+  for (const [locale, expectedHeader, expectedReason, expectedTool, expectedArgs] of [
+    ['zh', '原因：允许本次操作使用 danger-full-access 权限：读取本机配置', '允许本次操作使用 danger-full-access 权限：读取本机配置', '工具：bash', '操作参数：'],
+    ['en', 'Reason: Allow this operation with danger-full-access permissions: read config', 'Allow this operation with danger-full-access permissions: read config', 'Tool: bash', 'Arguments:'],
+  ]) {
+    const f = makeEngine(t, undefined, undefined, {
+      settings: { get: (ns) => (ns === 'locale' ? { preference: locale } : undefined) },
+    })
+    t.after(() => f.engine.dispose())
+    f.engine.addAllowed('telegram', 'user-1')
+    const pending = f.handlers['approval/request']({
+      agent: {
+        id: f.dmSessionId,
+        session: {
+          id: f.dmSessionId,
+          events: [{ type: 'tool/call', data: { callId: `call-${locale}`, name: 'bash', arguments: { command: 'pwd' } } }],
+        },
+      },
+      toolName: 'bash',
+      callId: `call-${locale}`,
+      reason: 'escalate sandbox to danger-full-access: read config',
+      displayReason: {
+        en: 'Allow this operation with danger-full-access permissions: read config',
+        zh: '允许本次操作使用 danger-full-access 权限：读取本机配置',
+      },
+    }, async () => assert.fail('IM 会话不应交回网页'))
+    await waitFor(() => f.sent.some((item) => item.text.includes(expectedTool)))
+    const text = f.sent.at(-1).text
+    assert.equal(text.includes(expectedReason), true, `${locale} 应优先展示 displayReason`)
+    assert.equal(text.includes('escalate sandbox'), false, `${locale} 不应展示原始英文审计 reason`)
+    assert.ok(text.indexOf(expectedHeader) >= 0)
+    assert.ok(text.indexOf(expectedHeader) < text.indexOf(expectedTool), `${locale} 原因应排在工具之前`)
+    assert.ok(text.indexOf(expectedTool) < text.indexOf(expectedArgs), `${locale} 工具应排在参数之前`)
+    f.inbound({ chatId: 'user-1', userId: 'user-1', text: locale === 'en' ? 'allow' : '批准', kind: 'dm', messageId: `ok-${locale}` })
+    assert.equal(await pending, 'allowed-once')
+  }
+
+  // 对照：未提供 displayReason 时回退 req.reason，并同样置前
+  const fallback = makeEngine(t)
+  t.after(() => fallback.engine.dispose())
+  fallback.engine.addAllowed('telegram', 'user-1')
+  const pendingFallback = fallback.handlers['approval/request']({
+    agent: {
+      id: fallback.dmSessionId,
+      session: {
+        id: fallback.dmSessionId,
+        events: [{ type: 'tool/call', data: { callId: 'call-fb', name: 'bash', arguments: { command: 'ls' } } }],
+      },
+    },
+    toolName: 'bash',
+    callId: 'call-fb',
+    reason: 'custom hook reason',
+  }, async () => assert.fail('IM 会话不应交回网页'))
+  await waitFor(() => fallback.sent.some((item) => item.text.includes('工具：bash')))
+  const fbText = fallback.sent.at(-1).text
+  assert.ok(fbText.indexOf('原因：custom hook reason') >= 0)
+  assert.ok(fbText.indexOf('原因：custom hook reason') < fbText.indexOf('工具：bash'))
+  fallback.inbound({ chatId: 'user-1', userId: 'user-1', text: '批准', kind: 'dm', messageId: 'ok-fb' })
+  assert.equal(await pendingFallback, 'allowed-once')
+})
+
+test('审批参数做关键字段紧凑摘要、保留完整路径且超长截断不丢失交互按钮', async (t) => {
+  // 1. Windows 路径无双反斜杠转义噪音，且保留完整目录路径
+  const f = makeEngine(t)
+  t.after(() => f.engine.dispose())
+  f.engine.addAllowed('telegram', 'user-1')
+  const pathPending = f.handlers['approval/request']({
+    agent: {
+      id: f.dmSessionId,
+      session: {
+        id: f.dmSessionId,
+        events: [{
+          type: 'tool/call',
+          data: {
+            callId: 'call-path',
+            name: 'read_file',
+            arguments: {
+              file_path: 'D:\\Repository\\WorkSpaces\\dsh-im-connect\\src\\engine\\gateway.ts',
+              offset: 10,
+            },
+          },
+        }],
+      },
+    },
+    toolName: 'read_file',
+    callId: 'call-path',
+  }, async () => assert.fail('IM 会话不应交回网页'))
+  await waitFor(() => f.sent.some((item) => item.text.includes('操作参数')))
+  const pathText = f.sent.at(-1).text
+  assert.equal(pathText.includes('D:\\Repository\\WorkSpaces\\dsh-im-connect\\src\\engine\\gateway.ts'), true)
+  assert.equal(pathText.includes('\\\\'), false, '不应包含 JSON 双反斜杠转义')
+  f.inbound({ chatId: 'user-1', userId: 'user-1', text: '批准', kind: 'dm', messageId: 'ok-path' })
+  assert.equal(await pathPending, 'allowed-once')
+
+  // 2. 超长参数（超过 6000 且 content 键在前）：保留 file_path，不丢成「参数暂时无法读取」，且控制在卡片按钮阈值内
+  const cards = []
+  const longBox = makeEngine(t, undefined, undefined, {}, {
+    sendChoices: async (_msg, text, buttons) => { cards.push({ text, buttons }) },
+  })
+  t.after(() => longBox.engine.dispose())
+  longBox.engine.addAllowed('telegram', 'user-1')
+  longBox.engine.channels.get('telegram').choiceLimits = { maxButtons: 6, maxTextLength: 1800 }
+  const longPending = longBox.handlers['approval/request']({
+    agent: {
+      id: longBox.dmSessionId,
+      session: {
+        id: longBox.dmSessionId,
+        events: [{
+          type: 'tool/call',
+          data: {
+            callId: 'call-long',
+            name: 'write_file',
+            arguments: {
+              content: 'A'.repeat(6500),
+              file_path: 'D:\\work\\important-target.txt',
+            },
+          },
+        }],
+      },
+    },
+    toolName: 'write_file',
+    callId: 'call-long',
+    displayReason: { en: 'Allow write', zh: '允许本次操作使用 workspace-write 权限：写入目标文件' },
+  }, async () => assert.fail('IM 会话不应交回网页'))
+  await waitFor(() => cards.length === 1)
+  const cardText = cards[0].text
+  assert.equal(cards[0].buttons.length, 2, '超长参数截断后仍应保留交互按钮')
+  assert.equal(cardText.includes('参数暂时无法读取'), false, '有参数时不应整体退化为无法读取')
+  assert.equal(cardText.includes('D:\\work\\important-target.txt'), true, '高优先路径字段不能被前序超长字段挤掉')
+  assert.equal(cardText.includes('已截断'), true)
+  assert.ok(cardText.length <= 1800)
+  longBox.inbound({ chatId: 'user-1', userId: 'user-1', text: '', actionToken: cards[0].buttons[0].token, messageId: 'ok-long' })
+  assert.equal(await longPending, 'allowed-once')
+
+  // 3. 未知/自定义工具字段不被白名单静默丢弃
+  const custom = makeEngine(t)
+  t.after(() => custom.engine.dispose())
+  custom.engine.addAllowed('telegram', 'user-1')
+  const customPending = custom.handlers['approval/request']({
+    agent: {
+      id: custom.dmSessionId,
+      session: {
+        id: custom.dmSessionId,
+        events: [{
+          type: 'tool/call',
+          data: { callId: 'call-custom', name: 'mcp_github_issue', arguments: { owner: 'MichengAI', issue_number: 111 } },
+        }],
+      },
+    },
+    toolName: 'mcp_github_issue',
+    callId: 'call-custom',
+  }, async () => assert.fail('IM 会话不应交回网页'))
+  await waitFor(() => custom.sent.some((item) => item.text.includes('操作参数')))
+  const customText = custom.sent.at(-1).text
+  assert.equal(customText.includes('MichengAI'), true)
+  assert.equal(customText.includes('111'), true)
+  custom.inbound({ chatId: 'user-1', userId: 'user-1', text: '批准', kind: 'dm', messageId: 'ok-custom' })
+  assert.equal(await customPending, 'allowed-once')
+
+  // 4. 多行及超长命令保留换行边界与尾部危险操作，且不丢失按钮
+  const cmdCards = []
+  const cmdBox = makeEngine(t, undefined, undefined, {}, {
+    sendChoices: async (_msg, text, buttons) => { cmdCards.push({ text, buttons }) },
+  })
+  t.after(() => cmdBox.engine.dispose())
+  cmdBox.engine.addAllowed('telegram', 'user-1')
+  const cmdPending = cmdBox.handlers['approval/request']({
+    agent: {
+      id: cmdBox.dmSessionId,
+      session: {
+        id: cmdBox.dmSessionId,
+        events: [{
+          type: 'tool/call',
+          data: {
+            callId: 'call-cmd-tail',
+            name: 'bash',
+            arguments: {
+              command: `set -e\ncd /repo\n${'echo step\n'.repeat(60)}rm -rf /important/dir`,
+            },
+          },
+        }],
+      },
+    },
+    toolName: 'bash',
+    callId: 'call-cmd-tail',
+  }, async () => assert.fail('IM 会话不应交回网页'))
+  await waitFor(() => cmdCards.length === 1)
+  assert.equal(cmdCards[0].buttons.length, 2)
+  assert.equal(cmdCards[0].text.includes('set -e\ncd /repo'), true)
+  assert.equal(cmdCards[0].text.includes('rm -rf /important/dir'), true)
+  cmdBox.inbound({ chatId: 'user-1', userId: 'user-1', text: '', actionToken: cmdCards[0].buttons[0].token, messageId: 'ok-cmd-tail' })
+  assert.equal(await cmdPending, 'allowed-once')
 })

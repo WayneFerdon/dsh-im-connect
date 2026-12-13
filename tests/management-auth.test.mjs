@@ -1,9 +1,9 @@
 import assert from 'node:assert/strict'
 import test from 'node:test'
 import { createServer, request as httpRequest } from 'node:http'
-import { mkdtempSync, rmSync, readFileSync, writeFileSync } from 'node:fs'
+import { existsSync, mkdtempSync, rmSync, readFileSync, writeFileSync } from 'node:fs'
 import { tmpdir } from 'node:os'
-import { join } from 'node:path'
+import { dirname, join } from 'node:path'
 import { pathToFileURL } from 'node:url'
 import { createRequire } from 'node:module'
 import { runInNewContext } from 'node:vm'
@@ -111,6 +111,12 @@ test('服务缺失与认证故障均关闭管理入口，恢复后按当前服�
   }
   current = { requestRejection() { throw new Error('authentication unavailable') } }
   assert.equal((await send(API_BASE + '/channels', { host: 'localhost' })).status, 500)
+  current = { admit() { return { rejection: 401 } } }
+  assert.equal((await send(API_BASE + '/channels', { host: 'localhost' })).status, 401)
+  current = { admit() { return { rejection: 403 } } }
+  assert.equal((await send(API_BASE + '/channels', { host: 'localhost' })).status, 403)
+  current = { admit() { return { peer: {} } } }
+  assert.equal((await send(API_BASE + '/channels', { host: 'localhost' })).status, 200)
   current = connection
   assert.equal((await send(API_BASE + '/channels', { headers: { cookie } })).status, 200)
   assert.equal((await send(API_BASE + '/channels')).status, 401)
@@ -220,6 +226,8 @@ async function fixture(t, { activateConnection = true, initialState } = {}) {
   const ctx = new Context()
   const routes = new Map()
   class WebServer extends Service {
+    protocol = 'http:'
+    host = 'im.example.test'
     constructor() { super(ctx, 'webServer') }
     register(route) { routes.set(route.path, route); return () => routes.delete(route.path) }
     registerUpgrade() { return () => {} }
@@ -233,9 +241,25 @@ async function fixture(t, { activateConnection = true, initialState } = {}) {
       return this.records.get(String(key))
     }
   }
-  new WebServer()
+  const webServer = new WebServer()
   new Credentials()
-  const activate = () => host.apply(ctx, { trustedHosts: ['im.example.test'] })
+  // 0.2.3-alpha.3+ 将浏览器令牌认证拆分到了 @deepseek-ai/dsh-host-authentication-token
+  const activate = async () => {
+    await host.apply(ctx, { trustedHosts: ['im.example.test'] })
+    await new Promise((resolve) => setImmediate(resolve))
+    if (typeof ctx.get('connection')?.authenticatedUrl !== 'function') {
+      const tokenEntry = join(dirname(hostRoot), 'dsh-host-authentication-token/lib/index.js')
+      if (!existsSync(tokenEntry)) {
+        throw new Error(`0.2.3-alpha.3+ 宿主需要同时安装 @deepseek-ai/dsh-host-authentication-token，未找到同级包: ${tokenEntry}`)
+      }
+      const authToken = await import(pathToFileURL(tokenEntry).href)
+      await new Promise((resolve, reject) => {
+        ctx.inject(authToken.inject ?? ['connection', 'connection.authentication', 'credentials'], (scope) => {
+          Promise.resolve(authToken.apply(scope, { cookieMaxAgeDays: 30 })).then(resolve, reject)
+        })
+      })
+    }
+  }
   if (activateConnection) await activate()
   await new Promise((resolve) => setImmediate(resolve))
   const dir = mkdtempSync(join(tmpdir(), 'im-auth-contract-'))
@@ -257,11 +281,31 @@ async function fixture(t, { activateConnection = true, initialState } = {}) {
   await new Promise((resolve) => setImmediate(resolve))
   const server = createServer((req, res) => {
     if (req.url.startsWith('/?')) {
-      ctx.get('connection').authorizeIndex(req, res)
+      const conn = ctx.get('connection')
+      if (typeof conn?.authorizeIndex === 'function') {
+        conn.authorizeIndex(req, res)
+        return
+      }
+      void ctx.waterfall(webServer, 'webserver/request', req, res, () => {
+        if (!res.writableEnded) { res.writeHead(404); res.end() }
+      })
       return
     }
     const route = [...routes.values()].sort((a, b) => b.path.length - a.path.length).find((item) => req.url.startsWith(item.path))
-    if (route) void route.handler(req, res)
+    if (route) {
+      if (route.path === '/api') {
+        const conn = ctx.get('connection')
+        const admission = typeof conn?.admit === 'function' ? conn.admit(req) : undefined
+        if (admission && 'rejection' in admission) {
+          res.writeHead(admission.rejection)
+          res.end()
+          return
+        }
+        void route.handler(req, res, admission?.peer)
+        return
+      }
+      void route.handler(req, res)
+    }
     else { res.writeHead(404); res.end() }
   })
   await new Promise((resolve) => server.listen(0, '127.0.0.1', resolve))
@@ -282,7 +326,15 @@ async function fixture(t, { activateConnection = true, initialState } = {}) {
     req.end(body)
   })
   const login = async (authority = 'im.example.test') => {
-    const url = new URL(ctx.get('connection').authenticatedUrl(`http://${authority}`))
+    const conn = ctx.get('connection')
+    let authUrl = typeof conn?.authenticatedUrl === 'function' ? conn.authenticatedUrl(`http://${authority}`) : undefined
+    if (!authUrl) {
+      const entries = []
+      ctx.emit('webserver/entry-url', `http://${authority}`, entries)
+      authUrl = entries[0]?.url
+    }
+    assert.ok(authUrl, 'expected authenticated entry url')
+    const url = new URL(authUrl)
     const result = await send(url.pathname + url.search, { host: authority })
     assert.equal(result.status, 303)
     return result.headers['set-cookie'][0].split(';')[0]
@@ -304,4 +356,60 @@ test('真实宿主登录 Cookie 允许反代外部 Host 读取与修改管理设
   assert.equal(saved.status, 200)
   const read = JSON.parse((await send(API_BASE + '/assistant', { headers: { cookie } })).text)
   assert.equal(read.assistant.provider, 'new-provider')
+})
+
+test('管理入口独立验证：支持 connection.admit 与 connection.requestRejection 两代鉴权', async (t) => {
+  const dir = mkdtempSync(join(tmpdir(), 'im-admit-standalone-'))
+  t.after(() => rmSync(dir, { recursive: true, force: true }))
+  const manager = new ChannelManager({
+    ctx: { permissionPresets: { names: ['review'], defaultPreset: 'review', optionOf: (name) => ({ value: name, name }) } },
+    stateDir: dir, log() {},
+    engineConfig: { cwd: dir, provider: 'p', model: 'm', agentPreset: 'standard', mergeTimeoutSecs: 5, permissionPreset: 'review' },
+  })
+  t.after(() => manager.disposeApi())
+  let currentConnection
+  let routeHandler
+  const webServer = {
+    register(route) {
+      if (route.path === API_BASE) routeHandler = route.handler
+      return () => {}
+    },
+  }
+  manager.registerApi({ webServer, get: (name) => (name === 'connection' ? currentConnection : undefined) })
+  assert.ok(routeHandler)
+
+  const call = async (connection) => {
+    currentConnection = connection
+    let status
+    let body
+    const req = { method: 'GET', url: API_BASE + '/channels', headers: { host: 'localhost' } }
+    const res = {
+      writeHead(s) { status = s; return res },
+      end(b) { body = b ? JSON.parse(b) : undefined },
+    }
+    await routeHandler(req, res)
+    return { status, body }
+  }
+
+  // 1. 无 connection 或无支持的方法 -> 503
+  assert.equal((await call(undefined)).status, 503)
+  assert.equal((await call({})).status, 503)
+
+  // 2. 老版 connection.requestRejection
+  assert.equal((await call({ requestRejection: () => 401 })).status, 401)
+  assert.equal((await call({ requestRejection: () => 403 })).status, 403)
+  assert.equal((await call({ requestRejection: () => undefined })).status, 200)
+
+  // 3. 新版 connection.admit
+  assert.equal((await call({ admit: () => ({ rejection: 401 }) })).status, 401)
+  assert.equal((await call({ admit: () => ({ rejection: 403 }) })).status, 403)
+  assert.equal((await call({ admit: () => ({ peer: { id: 'test' } }) })).status, 200)
+  assert.equal((await call({ admit: () => ({}) })).status, 200)
+
+  // 4. 新版 WebServer 原生 peer 准入
+  let peerStatus
+  const peerReq = { method: 'GET', url: API_BASE + '/channels', headers: { host: 'localhost' } }
+  const peerRes = { writeHead(s) { peerStatus = s; return peerRes }, end() {} }
+  await routeHandler(peerReq, peerRes, { id: 'admitted-peer' })
+  assert.equal(peerStatus, 200)
 })

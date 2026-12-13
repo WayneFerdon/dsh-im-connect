@@ -18,9 +18,10 @@ export interface DeliveryOutcome {
     definite?: boolean;
 }
 /**
- * 平台是否已经明确答复「本次发送没有送达」。
+ * 是否有明确证据证明本次发送未落地。
  *
- * 只认渠道显式抛出的 {@link DeliveryRejected}（例如微信
+ * {@link DeliveryUnavailable} 只用于适配器证明连接建立前失败、请求尚未提交。
+ * 另一类是渠道显式抛出的 {@link DeliveryRejected}（例如微信
  * `/ilink/bot/sendmessage ret=-2 … prepare failed`、HTTP 429/503）：
  * 这类响应说明请求到达平台但未被受理，重发不会让用户收到两条。
  *
@@ -63,6 +64,7 @@ export declare class ImEngine {
     private readonly resolvePrivateAccess;
     private readonly resolveCommandPermissions;
     private readonly sendRetryDelaysMs;
+    private readonly resolveGroupAccess;
     private readonly deferred;
     private deferredTimer?;
     private recovering;
@@ -89,6 +91,8 @@ export declare class ImEngine {
     private readonly streamHints;
     private readonly disposeEvents;
     private readonly wrappedUserQuestionServices;
+    /** 归档集合读不到时只告警一次，避免每条消息刷日志。 */
+    private archivedUnknownWarned;
     private legacyServiceTimer?;
     private disposed;
     private readonly questionSelections;
@@ -99,6 +103,9 @@ export declare class ImEngine {
     private readonly chatCommands;
     private readonly commandScopes;
     private readonly inputScopes;
+    /** 显式声明 NO_REPLY 静默协议的回合，收口时不追加任何通知。 */
+    private readonly silentTurns;
+    private recordSilentTurn;
     /** 话题名回写状态：默认一个话题只命名一次。 */
     private readonly topicTitles;
     private readonly topicWrites;
@@ -113,7 +120,7 @@ export declare class ImEngine {
      * @param sendRetryDelaysMs 分片发送退避表；测试可传 `[0]` 关闭等待。
      * @param topicTitleFile 话题名状态文件；缺省只在进程内去重。
      */
-    constructor(ctx: Context, store: SessionMapStore, seen: SeenStore, config: EngineConfig, log: (line: string) => void, onUnauthorized?: ((channelId: string, msg: ImMessage) => string) | undefined, resolveConfig?: (channelId: string) => EngineConfig, resolvePrivateAccess?: (channelId: string) => 'approved' | 'all', resolveCommandPermissions?: (channelId: string) => CommandPermissions, deliveryFile?: string, sendRetryDelaysMs?: readonly number[], topicTitleFile?: string, notify?: NotifyWiring, disconnectFile?: string);
+    constructor(ctx: Context, store: SessionMapStore, seen: SeenStore, config: EngineConfig, log: (line: string) => void, onUnauthorized?: ((channelId: string, msg: ImMessage) => string) | undefined, resolveConfig?: (channelId: string) => EngineConfig, resolvePrivateAccess?: (channelId: string) => 'approved' | 'all', resolveCommandPermissions?: (channelId: string) => CommandPermissions, deliveryFile?: string, sendRetryDelaysMs?: readonly number[], topicTitleFile?: string, resolveGroupAccess?: (channelId: string) => 'all' | 'approved' | 'disabled', notify?: NotifyWiring, disconnectFile?: string);
     renameSession(sessionId: string, title: string): boolean;
     removeSession(sessionId: string): Promise<boolean>;
     cleanupMissingSession(sessionId: string): Promise<boolean>;
@@ -121,7 +128,8 @@ export declare class ImEngine {
     setModel(provider: string, model: string, reasoningEffort?: string): void;
     setCwd(cwd: string): void;
     setPermission(permission: string): void;
-    attachMappedSessions(): Promise<void>;
+    recoverMappedSessions(): Promise<void>;
+    attachMappedSessions(active: () => boolean): Promise<void>;
     register(channel: ChannelAdapter): void;
     unregister(channelId: string): void;
     addAllowed(channelId: string, userId: string): void;
@@ -134,6 +142,10 @@ export declare class ImEngine {
     private userAllowed;
     private cancelSessionInteractions;
     private isAuthorized;
+    private accessDecision;
+    /** 归档集合来自宿主全局 archive 集；读不到注册表时按“未归档”处理，只告警一次。 */
+    private isArchivedSession;
+    private isActorAuthorized;
     private rejectUnauthorized;
     private handleInbound;
     private validDelivery;
@@ -162,6 +174,9 @@ export declare class ImEngine {
     private detailCommand;
     private handleCommand;
     private takeMergedMessages;
+    private composeMergedMessage;
+    /** 合并投递失败时就地记日志并通知用户，避免拖垮定时器或吞掉后续新发言人消息。 */
+    private injectMergedSafely;
     /**
      * 距上一条消息超过阈值时换会话：隔了很久回来，通常不是同一件事。
      *
@@ -206,6 +221,7 @@ export declare class ImEngine {
      * 谁先答算谁；按钮没送出去（群聊目标、渠道不支持）才退回「只提醒」。
      */
     private bridgeRemoteApproval;
+    private recoverQuestionActor;
     private onUserQuestions;
     /**
      * DSH 0.1.1-rc.2 exposes a mutable provider behind a stable service.ask.
@@ -251,7 +267,7 @@ export declare class ImEngine {
     private observeTopicEdit;
     /** /rename 之后把新标题同步到话题名（显式操作，不受 once 限制）。 */
     renameTopicNow(sessionId: string, title: string): Promise<void>;
-    /** 正常交付保持安静；仅异常结果追加必要文字提示。 */
+    /** 正常交付与空回复回合保持安静；仅异常失败结果追加必要文字提示。 */
     private notifyCompletion;
     /** 逐片发送；返回是否至少送达过一片，供调用方决定是否标记已投递。 */
     private deliver;
@@ -272,6 +288,10 @@ export declare class ImEngine {
      */
     segmentInstructionForSession(sessionId: string): string;
     /**
+     * 飞书/Lark 群聊发送者元信息系统提示：只对已绑定飞书或 Lark 群聊的会话注入。
+     */
+    groupContextInstructionForSession(sessionId: string): string;
+    /**
      * 发送一个分片，平台明确拒绝时按 {@link SEND_RETRY_DELAYS_MS} 退避重试。
      * 结果不明的失败（超时、网络中断）立即返回：请求可能已经送达。
      * 等待超过 `deadline` 就放弃，让整条回复的重试开销有上界。
@@ -279,6 +299,7 @@ export declare class ImEngine {
     private sendChunk;
     private formatQuestion;
     private questionDeliveryText;
+    private canDeliverGroupInteraction;
     private deliverQuestionInteraction;
     private announceApprovalTimedOut;
     /** 宿主原生提示先答了：把 IM 里那张还挂着的卡片收掉，别让用户白点。 */
