@@ -408,6 +408,7 @@ IM 会话的投递路径、交付记录、`/delivery` 补发、话题命名等�
 | --- | --- | --- |
 | v1.0.18 | v1.10.4 | 区分 `max-tokens` 与用户取消：进度卡片不再一律显示 🚫已取消（有内容未全部送达时才 ❌处理失败，否则 ✅已结束），收口文案改为「本次处理已达到输出长度上限…可发送「继续」接续生成。」；`assets/icon.svg` 作为插件图标 |
 | v1.0.19–1.0.35 | v1.11.0 | 分段回复（`segments.ts`，QQ 开放，账号级开关+随机间隔）；思考过程折叠（Telegram `sendThinking`）；空闲换会话；IM 会话 id 统一为 `dsh-im-session-<UUID>`（保留 `im:` legacy 解析）；交付守护（未认领回合守护、收口串行化 `KeyedSerialQueue`、`requiresDefinite`/`cardUnknown` 重试判定）；文件投递严格对齐宿主 tool-present；任务树过滤（`taskTreeSessions`）；**API 前缀迁到 `/api/michengai/<name>` 命名空间**；**移除在线更新器**（`plugin-updater.ts` 与设置页更新 UI 一并删除）；客户端 8 语言 i18n；Telegram 约 20 项修复（重试、冷却、占位清理、群触发策略、折叠思考） |
+| v1.0.36–1.0.62 | v1.12.0 | **DSH 0.2.3 → 0.3.0-rc.1 适配**（peer 上界 `<0.4.0-0`、cordis 4.2 稳定化、devDeps 钉 `0.3.0-rc.1`）；飞书群发者身份/mentions 注入与思考块；会话归档探测与 `/steer` 拒绝归档会话；多账号 `channelSessions()` 按 accountId 分组 + `accountGroupLabel`；群聊准入策略 `resolveGroupAccess`；审批详情统一 `buildApprovalPrompt`（displayReason 本地化、关键参数摘要）；离线恢复/工作区启动对齐。fork 侧：`approvalPrompt` 随之走上游封装（IM 独占语义，并行文案仍在 `formatPendingNotice`）；三态字段（listening/responding/notify）移到 `SessionRecord` 并由多账号 `channelSessions()` 下发；客户端原会话状态补丁拆为 5 个小补丁适配新版 `client.js`；`isSelectableSession`/`modelCatalog()` 新 helper 与 fork 按钮定制融合 |
 
 `max-tokens` 这个修法与本 fork 的 v1.9.0 兜底是**互补的两条出口**，同一轮只会走一条：
 这一轮有 IM 进度卡片时由上游收口文案负责（卡片存在 → 兜底不介入）；没有卡片时
